@@ -1,0 +1,207 @@
+"""
+PyTorch Multimodal Dataset & Dynamic Padding Collator for CARBON-1 From-Scratch Training.
+Loads aligned:
+  - 24kHz Japanese clean vocals
+  - 24kHz Hindi/Hinglish studio vocals
+  - Japanese source transcript + scene context + Hinglish target script
+  - Speaker & Emotion labels
+  - 2D Anime mouth ROI video frames (from .pt/.npy tensor cache or video frames)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, List, Optional
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+from dubme_carbon.data.schema import DubbingManifestEntry
+from dubme_carbon.text.hinglish_processor import EMOTION_TAGS, HinglishProcessor
+
+
+class AnimeDubbingDataset(Dataset):
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        processor: HinglishProcessor,
+        dataset_root: Optional[str | Path] = None,
+        sample_rate: int = 24000,
+        roi_size: int = 48,
+        video_fps: float = 24.0,
+    ) -> None:
+        self.manifest_path = Path(manifest_path)
+        self.root = Path(dataset_root) if dataset_root is not None else self.manifest_path.parent
+        self.processor = processor
+        self.sample_rate = sample_rate
+        self.roi_size = roi_size
+        self.video_fps = video_fps
+
+        self.entries: List[DubbingManifestEntry] = []
+        with self.manifest_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    self.entries.append(DubbingManifestEntry.from_dict(json.loads(line)))
+
+        unique_spk = sorted({e.character_id for e in self.entries})
+        self.spk_to_idx: Dict[str, int] = {cid: i for i, cid in enumerate(unique_spk)}
+        self.emo_to_idx: Dict[str, int] = {etag: i for i, etag in enumerate(EMOTION_TAGS)}
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def _load_wav_24k(self, path: Path) -> torch.Tensor:
+        audio, sr = sf.read(str(path), dtype="float32")
+        if audio.ndim == 2:
+            audio = audio.mean(axis=-1)
+        wav = torch.from_numpy(audio)
+        if sr != self.sample_rate:
+            new_len = int(round(wav.numel() * self.sample_rate / sr))
+            wav = F.interpolate(wav[None, None, :], size=new_len, mode="linear", align_corners=False).view(-1)
+        return wav
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        entry = self.entries[idx]
+        ja_wav = self._load_wav_24k(self.root / entry.ja_audio_path)
+        hi_wav = self._load_wav_24k(self.root / entry.hi_audio_path)
+
+        # Match exact sample count for frame-locked isochrony training
+        common_samples = min(ja_wav.numel(), hi_wav.numel())
+        ja_wav = ja_wav[:common_samples]
+        hi_wav = hi_wav[:common_samples]
+
+        pv = self.processor.text_to_phonemes_and_visemes(entry.hi_hinglish_transcript)
+        src_ids = self.processor.encode_japanese_source(
+            ja_text=entry.ja_transcript,
+            syllable_budget=pv.syllable_count,
+            style=entry.style,
+            emotion=entry.emotion,
+            scene_context=entry.scene_context,
+        )
+        tgt_ids = self.processor.encode_hinglish_target(entry.hi_hinglish_transcript)
+
+        # Load cached 2D anime mouth ROI frames [Tv, 3, H, W] if available, else synthesize aligned flap tensor
+        dur_sec = float(common_samples) / float(self.sample_rate)
+        num_vid_frames = max(4, int(round(dur_sec * self.video_fps)))
+        roi_frames: Optional[torch.Tensor] = None
+        if entry.anime_roi_video_path:
+            roi_path = self.root / entry.anime_roi_video_path
+            if roi_path.exists() and roi_path.suffix == ".pt":
+                roi_frames = torch.load(str(roi_path), map_location="cpu", weights_only=True).float()
+                if roi_frames.shape[-1] != self.roi_size:
+                    roi_frames = F.interpolate(
+                        roi_frames, size=(self.roi_size, self.roi_size), mode="bilinear", align_corners=False
+                    )
+                num_vid_frames = roi_frames.shape[0]
+
+        if entry.mouth_flap_states is not None and len(entry.mouth_flap_states) >= 2:
+            flap_labels = torch.tensor(entry.mouth_flap_states[:num_vid_frames], dtype=torch.long)
+            if flap_labels.numel() < num_vid_frames:
+                flap_labels = F.pad(flap_labels, (0, num_vid_frames - flap_labels.numel()), value=0)
+        else:
+            flap_labels = torch.zeros(num_vid_frames, dtype=torch.long)
+
+        if roi_frames is None:
+            # Fallback clean geometric cel mouth ROI matching flap_labels
+            roi_frames = torch.full((num_vid_frames, 3, self.roi_size, self.roi_size), 0.92)
+            mid = self.roi_size // 2
+            for f_i in range(num_vid_frames):
+                st = int(flap_labels[f_i].item())
+                h_open = 1 + st * 2
+                roi_frames[f_i, 0, mid - h_open : mid + h_open, mid - 8 : mid + 8] = 0.75
+                roi_frames[f_i, 1:, mid - h_open : mid + h_open, mid - 8 : mid + 8] = 0.28
+
+        return {
+            "segment_id": entry.segment_id,
+            "character_id": entry.character_id,
+            "spk_label": self.spk_to_idx[entry.character_id],
+            "emo_label": self.emo_to_idx.get(entry.emotion, 0),
+            "ja_wav": ja_wav,
+            "hi_wav": hi_wav,
+            "src_ids": torch.tensor(src_ids, dtype=torch.long),
+            "tgt_ids": torch.tensor(tgt_ids, dtype=torch.long),
+            "phoneme_ids": torch.tensor(pv.phoneme_ids, dtype=torch.long),
+            "viseme_ids": torch.tensor(pv.viseme_ids, dtype=torch.long),
+            "aperture_targets": torch.tensor(pv.aperture_targets, dtype=torch.float32),
+            "syllable_count": pv.syllable_count,
+            "roi_frames": roi_frames[:num_vid_frames],
+            "flap_labels": flap_labels[:num_vid_frames],
+        }
+
+
+def collate_dubbing_batch(batch: List[Dict[str, object]]) -> Dict[str, torch.Tensor]:
+    B = len(batch)
+    max_wav = max(item["ja_wav"].numel() for item in batch)  # type: ignore[union-attr]
+    max_src = max(item["src_ids"].numel() for item in batch)  # type: ignore[union-attr]
+    max_tgt = max(item["tgt_ids"].numel() for item in batch)  # type: ignore[union-attr]
+    max_ph = max(item["phoneme_ids"].numel() for item in batch)  # type: ignore[union-attr]
+    max_vid = max(item["roi_frames"].shape[0] for item in batch)  # type: ignore[union-attr]
+    _, C, H, W = batch[0]["roi_frames"].shape  # type: ignore[union-attr]
+
+    ja_wavs = torch.zeros((B, max_wav), dtype=torch.float32)
+    hi_wavs = torch.zeros((B, max_wav), dtype=torch.float32)
+    wav_lengths = torch.zeros(B, dtype=torch.long)
+
+    src_ids = torch.zeros((B, max_src), dtype=torch.long)
+    tgt_ids = torch.zeros((B, max_tgt), dtype=torch.long)
+    phoneme_ids = torch.zeros((B, max_ph), dtype=torch.long)
+    viseme_ids = torch.zeros((B, max_ph), dtype=torch.long)
+    aperture_targets = torch.zeros((B, max_ph), dtype=torch.float32)
+
+    roi_frames = torch.zeros((B, max_vid, C, H, W), dtype=torch.float32)
+    flap_labels = torch.zeros((B, max_vid), dtype=torch.long)
+    vid_lengths = torch.zeros(B, dtype=torch.long)
+
+    spk_labels = torch.zeros(B, dtype=torch.long)
+    emo_labels = torch.zeros(B, dtype=torch.long)
+    syllable_counts = torch.zeros(B, dtype=torch.long)
+
+    for i, item in enumerate(batch):
+        jw: torch.Tensor = item["ja_wav"]  # type: ignore[assignment]
+        hw: torch.Tensor = item["hi_wav"]  # type: ignore[assignment]
+        ja_wavs[i, : jw.numel()] = jw
+        hi_wavs[i, : hw.numel()] = hw
+        wav_lengths[i] = jw.numel()
+
+        s_id: torch.Tensor = item["src_ids"]  # type: ignore[assignment]
+        t_id: torch.Tensor = item["tgt_ids"]  # type: ignore[assignment]
+        p_id: torch.Tensor = item["phoneme_ids"]  # type: ignore[assignment]
+        v_id: torch.Tensor = item["viseme_ids"]  # type: ignore[assignment]
+        ap_t: torch.Tensor = item["aperture_targets"]  # type: ignore[assignment]
+
+        src_ids[i, : s_id.numel()] = s_id
+        tgt_ids[i, : t_id.numel()] = t_id
+        phoneme_ids[i, : p_id.numel()] = p_id
+        viseme_ids[i, : v_id.numel()] = v_id
+        aperture_targets[i, : ap_t.numel()] = ap_t
+
+        rf: torch.Tensor = item["roi_frames"]  # type: ignore[assignment]
+        fl: torch.Tensor = item["flap_labels"]  # type: ignore[assignment]
+        tv = rf.shape[0]
+        roi_frames[i, :tv] = rf
+        flap_labels[i, :tv] = fl
+        vid_lengths[i] = tv
+
+        spk_labels[i] = int(item["spk_label"])  # type: ignore[arg-type]
+        emo_labels[i] = int(item["emo_label"])  # type: ignore[arg-type]
+        syllable_counts[i] = int(item["syllable_count"])  # type: ignore[arg-type]
+
+    return {
+        "ja_wav": ja_wavs,
+        "hi_wav": hi_wavs,
+        "wav_lengths": wav_lengths,
+        "src_ids": src_ids,
+        "tgt_ids": tgt_ids,
+        "phoneme_ids": phoneme_ids,
+        "viseme_ids": viseme_ids,
+        "aperture_targets": aperture_targets,
+        "roi_frames": roi_frames,
+        "flap_labels": flap_labels,
+        "vid_lengths": vid_lengths,
+        "spk_labels": spk_labels,
+        "emo_labels": emo_labels,
+        "syllable_counts": syllable_counts,
+    }

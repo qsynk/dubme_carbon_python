@@ -1,0 +1,82 @@
+preset_name: carbon_base_lowgpu
+dsp:
+  sample_rate: 24000
+  n_fft: 960
+  hop_length: 240
+  win_length: 960
+  n_mels: 80
+  fmin: 40.0
+  fmax: 11800.0
+  f0_min: 65.0
+  f0_max: 950.0
+speaker_vault:
+  mel_channels: 80
+  hidden_dim: 192
+  speaker_dim: 128
+  emotion_dim: 128
+  num_emotion_archetypes: 8
+  num_layers: 4
+  ema_momentum: 0.85
+  similarity_threshold: 0.78
+anime_vision:
+  roi_size: 64
+  num_flap_classes: 5
+  vision_dim: 96
+  retarget_channels: 48
+  video_fps: 24.0
+script_adapter:
+  src_vocab_size: 512
+  tgt_vocab_size: 768
+  d_model: 192
+  n_heads: 4
+  enc_layers: 3
+  dec_layers: 3
+  ffn_mult: 4
+  dropout: 0.1
+  max_seq_len: 256
+  max_syllable_budget: 64
+prosody_planner:
+  phoneme_vocab_size: 160
+  num_visemes: 12
+  d_model: 192
+  conv_layers: 4
+  kernel_size: 5
+  dropout: 0.1
+  flap_lock_weight: 0.65
+acoustic_cfm:
+  mel_dim: 80
+  cond_dim: 192
+  hidden_dim: 192
+  num_blocks: 4
+  n_heads: 4
+  sigma_min: 0.0001
+  default_ode_steps: 4
+vocos:
+  mel_dim: 80
+  hidden_dim: 256
+  intermediate_dim: 512
+  num_layers: 6
+  n_fft: 960
+  hop_length: 240
+  use_harmonic_excitation: true
+watermark:
+  sample_rate: 24000
+  n_fft: 960
+  hop_length: 240
+  band_bin_start: 26
+  band_bin_end: 154
+  preamble_bits:
+  - 1
+  - 1
+  - 1
+  - 0
+  - 0
+  - 1
+  - 0
+  - 1
+  magic_byte: 203
+  model_version: 1
+  default_signature_id: 1955
+  hidden_dim: 96
+  embed_strength: 0.085
+  seed: 20261201

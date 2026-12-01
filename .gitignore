@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+rust_inference/target/
+artifacts_out/
+checkpoints/
+synthetic_demo_data/
+*.ckpt
+*.pt
+*.tmp
+.DS_Store
