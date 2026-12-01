@@ -1,8 +1,9 @@
-//! `carbon-infer` Production Rust CLI for Fast CPU / Low-End Edge Inference & Watermark Forensics.
+//! `carbon-infer` Production Rust CLI for Autonomous CPU / Low-End Edge Omni-Dubbing & Watermark Forensics.
 //! Subcommands:
-//!   - `dub`: Synthesize 24kHz watermarked Hinglish studio vocals from exported CARBON-1 Safetensors
+//!   - `dub`: Autonomous 24kHz dubbing (auto voice recognition + Japanese ASR + Hinglish script + CarbonSign!)
+//!   - `dub-long`: Constant-RAM streaming dubber for up to 3+ hour WAV files (auto denoises, skips songs, writes SRT!)
 //!   - `verify`: Detect & verify CarbonSign vocal signature on ANY edited, cut, or SFX-mixed WAV
-//!   - `benchmark`: Benchmark CPU Real-Time Factor (RTF) for synthesis & forensic watermark detection
+//!   - `benchmark`: Benchmark CPU Real-Time Factor (RTF) for full autonomous synthesis & watermark detection
 
 use dubme_carbon_rs::{read_wav_mono_f32, write_wav_pcm16, RustCarbonEngine};
 use serde_json::json;
@@ -14,7 +15,8 @@ use std::time::Instant;
 fn print_usage() {
     eprintln!(
         "Usage:
-  carbon-infer dub --bundle <DIR> --ja-wav <WAV> --script <TEXT> --out <WAV> [--char-id <ID>] [--sig-id <HEX>] [--steps <N>]
+  carbon-infer dub --bundle <DIR> --ja-wav <WAV> --out <WAV> [--script <TEXT>] [--ja-text <TEXT>] [--char-id <ID>] [--denoise] [--skip-songs] [--sig-id <HEX>] [--steps <N>]
+  carbon-infer dub-long --bundle <DIR> --in <WAV> --out <WAV> [--sig-id <HEX>] [--steps <N>] [--no-skip-songs]
   carbon-infer verify --bundle <DIR> --audio <WAV>
   carbon-infer benchmark --bundle <DIR> [--duration-sec <SEC>]"
     );
@@ -52,13 +54,14 @@ fn main() {
                 print_usage();
                 process::exit(1);
             }));
-            let script = get_flag("--script")
-                .unwrap_or_else(|| "Ruko! Yeh bilkul impossible hai, captain!".to_string());
+            let script = get_flag("--script");
+            let ja_text = get_flag("--ja-text");
             let out_path = PathBuf::from(get_flag("--out").unwrap_or_else(|| "rust_dubbed.wav".to_string()));
             let char_id = get_flag("--char-id");
             let sig_id = get_flag("--sig-id").map(|s| parse_u16_any(&s));
             let steps = get_flag("--steps").and_then(|s| s.parse::<usize>().ok());
             let skip_songs = args.iter().any(|a| a == "--skip-songs");
+            let denoise = args.iter().any(|a| a == "--denoise");
 
             let mut engine = RustCarbonEngine::load_bundle(&bundle).unwrap_or_else(|e| {
                 eprintln!("Error loading bundle: {}", e);
@@ -69,14 +72,17 @@ fn main() {
                 process::exit(1);
             });
 
-            let res = engine.dub_utterance_ext(
+            let res = engine.dub_utterance_auto(
                 &ja_wav,
-                &script,
+                ja_text.as_deref(),
+                script.as_deref(),
                 char_id.as_deref(),
+                "",
                 None,
                 sig_id,
                 steps,
                 skip_songs,
+                denoise,
             );
             write_wav_pcm16(&out_path, &res.dubbed_wav, res.sample_rate as u32).unwrap_or_else(|e| {
                 eprintln!("Error writing WAV: {}", e);
@@ -84,6 +90,32 @@ fn main() {
             });
 
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+        "dub-long" => {
+            let bundle = PathBuf::from(get_flag("--bundle").unwrap_or_else(|| {
+                print_usage();
+                process::exit(1);
+            }));
+            let in_path = PathBuf::from(get_flag("--in").unwrap_or_else(|| {
+                print_usage();
+                process::exit(1);
+            }));
+            let out_path = PathBuf::from(get_flag("--out").unwrap_or_else(|| "rust_long_master.wav".to_string()));
+            let sig_id = get_flag("--sig-id").map(|s| parse_u16_any(&s));
+            let steps = get_flag("--steps").and_then(|s| s.parse::<usize>().ok());
+            let skip_songs = !args.iter().any(|a| a == "--no-skip-songs");
+
+            let mut engine = RustCarbonEngine::load_bundle(&bundle).unwrap_or_else(|e| {
+                eprintln!("Error loading bundle: {}", e);
+                process::exit(1);
+            });
+            let rep = engine
+                .dub_long_wav_file(&in_path, &out_path, sig_id, steps, skip_songs)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error in dub-long: {}", e);
+                    process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         }
         "verify" => {
             let bundle = PathBuf::from(get_flag("--bundle").unwrap_or_else(|| {
@@ -142,13 +174,18 @@ fn main() {
                 })
                 .collect();
 
-            let dub_res = engine.dub_utterance(
+            // Benchmark FULL autonomous pipeline (auto voice recognition + Japanese ASR + Hinglish Script LM + Vocoder + CarbonSign!)
+            let dub_res = engine.dub_utterance_auto(
                 &synth_ja,
-                "Ruko! Hamara plan abhi bilkul ready hai, captain!",
-                Some("char_ren"),
+                None,
+                None,
+                None,
+                "",
                 None,
                 Some(0x7A3),
                 None,
+                false,
+                true,
             );
             let t_det = Instant::now();
             let ver_res = engine.verify_watermark(&dub_res.dubbed_wav);
@@ -157,6 +194,9 @@ fn main() {
             let summary = json!({
                 "preset": engine.preset_name,
                 "utterance_duration_sec": dur_sec,
+                "auto_character_id": dub_res.character_id,
+                "auto_ja_transcript": dub_res.ja_transcript,
+                "auto_hinglish_script": dub_res.hinglish_script,
                 "dub_synthesis_ms": dub_res.elapsed_ms,
                 "dub_real_time_factor": dub_res.real_time_factor,
                 "speedup_vs_realtime": (1.0 / dub_res.real_time_factor * 100.0).round() / 100.0,

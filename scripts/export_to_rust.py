@@ -11,9 +11,11 @@ from dubme_carbon.config import (
     AudioDSPConfig,
     CarbonModelConfig,
     CarbonSignConfig,
+    ConformerASRConfig,
     ProsodyPlannerConfig,
     ScriptAdapterConfig,
     SpeakerVaultConfig,
+    VocalDenoiserConfig,
     VocosConfig,
 )
 from dubme_carbon.models.carbon_system import CarbonDubbingSystem
@@ -32,7 +34,9 @@ def main() -> None:
     cfg = CarbonModelConfig(
         preset_name=raw.get("preset_name", "exported"),
         dsp=AudioDSPConfig(**raw["dsp"]),
+        denoiser=VocalDenoiserConfig(**raw.get("denoiser", {})),
         speaker_vault=SpeakerVaultConfig(**raw["speaker_vault"]),
+        asr=ConformerASRConfig(**raw.get("asr", {})),
         anime_vision=AnimeVisionConfig(**raw["anime_vision"]),
         script_adapter=ScriptAdapterConfig(**raw["script_adapter"]),
         prosody_planner=ProsodyPlannerConfig(**raw["prosody_planner"]),

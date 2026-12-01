@@ -109,7 +109,7 @@ impl RustVoiceVault {
         query_spk: &[f32],
         hint_id: Option<&str>,
         detected_f0_hz: Option<f32>,
-    ) -> (String, Vec<f32>, f32, f32) {
+    ) -> (String, Vec<f32>, f32, f32, bool) {
         let q = l2_normalize(query_spk);
         let init_f0 = detected_f0_hz.filter(|&f| f > 45.0).unwrap_or(185.0);
 
@@ -129,15 +129,26 @@ impl RustVoiceVault {
                     }
                 }
                 entry.meta.utterance_count += 1;
-                return (hid.to_string(), entry.centroid.clone(), sim, entry.meta.base_f0_hz);
+                return (hid.to_string(), entry.centroid.clone(), sim, entry.meta.base_f0_hz, true);
             }
         }
 
         let mut best_id: Option<String> = None;
+        let mut best_score = -1.0f32;
         let mut best_sim = -1.0f32;
         for (cid, entry) in &self.entries {
             let sim = cosine_sim(&q, &entry.centroid);
-            if sim > best_sim {
+            let score = if let Some(f0) = detected_f0_hz.filter(|&f| f > 45.0) {
+                if entry.meta.base_f0_hz > 45.0 {
+                    sim + 0.08 - 0.30 * (f0 / entry.meta.base_f0_hz).ln().abs()
+                } else {
+                    sim
+                }
+            } else {
+                sim
+            };
+            if score > best_score {
+                best_score = score;
                 best_sim = sim;
                 best_id = Some(cid.clone());
             }
@@ -145,7 +156,7 @@ impl RustVoiceVault {
 
         if hint_id.is_none() {
             if let Some(cid) = best_id {
-                if best_sim >= self.similarity_threshold {
+                if best_score >= self.similarity_threshold {
                     let entry = self.entries.get_mut(&cid).unwrap();
                     if !entry.meta.locked {
                         let blended: Vec<f32> = entry
@@ -160,7 +171,7 @@ impl RustVoiceVault {
                         }
                     }
                     entry.meta.utterance_count += 1;
-                    return (cid, entry.centroid.clone(), best_sim, entry.meta.base_f0_hz);
+                    return (cid, entry.centroid.clone(), best_sim, entry.meta.base_f0_hz, true);
                 }
             }
         }
@@ -180,6 +191,6 @@ impl RustVoiceVault {
             centroid: q.clone(),
         };
         self.entries.insert(new_id.clone(), entry);
-        (new_id, q, 1.0, init_f0)
+        (new_id, q, 1.0, init_f0, false)
     }
 }

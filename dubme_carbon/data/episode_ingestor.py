@@ -163,25 +163,115 @@ class EpisodeDualTrackIngestor:
         speaker_cluster_threshold: float = 0.84,
         roi_size: int = 64,
         video_fps: int = 24,
+        denoise_tracks: bool = True,
+        carbon_system=None,
+        auto_whisper: bool = False,
     ) -> None:
+        from dubme_carbon.config import VocalDenoiserConfig
+        from dubme_carbon.models.vocal_denoiser import StudioNeuralStemDenoiser
+
         self.sr = sample_rate
         self.dsp = AudioDSP()
         self.song_detector = AnimeSongDetector(dsp=self.dsp)
+        self.carbon_system = carbon_system
+        self.denoiser = (
+            carbon_system.vocal_denoiser
+            if carbon_system is not None
+            else StudioNeuralStemDenoiser(VocalDenoiserConfig(hidden_dim=48, num_layers=2), dsp=self.dsp)
+        )
+        self.denoise_tracks = denoise_tracks
+        self.auto_whisper = auto_whisper
+        self._whisper_model = None
         self.speaker_cluster_threshold = speaker_cluster_threshold
         self.roi_size = roi_size
         self.video_fps = video_fps
-        # Persistent series-wide speaker cluster centroids [D_desc]
         self.speaker_centroids: Dict[str, np.ndarray] = {}
 
+    def _resolve_track_path(self, episode_dir: Path, candidates: Tuple[str, ...]) -> Optional[Path]:
+        for name in candidates:
+            p = episode_dir / name
+            if p.exists():
+                return p
+        return None
+
     def _load_mono_24k(self, path: Path) -> np.ndarray:
+        if path.suffix.lower() not in (".wav", ".flac", ".ogg"):
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-i", str(path),
+                        "-ac", "1", "-ar", str(self.sr),
+                        tmp.name,
+                    ],
+                    check=True,
+                )
+                audio, _ = sf.read(tmp.name, dtype="float32")
+                return audio.astype(np.float32)
+
         audio, sr = sf.read(str(path), dtype="float32")
         if audio.ndim == 2:
             audio = audio.mean(axis=-1)
         if sr != self.sr:
-            t = torch.from_numpy(audio)[None, None, :]
-            new_len = int(round(audio.size * self.sr / sr))
-            audio = F.interpolate(t, size=new_len, mode="linear", align_corners=False).view(-1).numpy()
+            # Chunked resample so 3-hour WAVs stay light in memory
+            chunk = sr * 120
+            parts = []
+            for i in range(0, audio.size, chunk):
+                sl = audio[i : i + chunk]
+                t = torch.from_numpy(sl)[None, None, :]
+                new_len = max(1, int(round(sl.size * self.sr / sr)))
+                parts.append(
+                    F.interpolate(t, size=new_len, mode="linear", align_corners=False).view(-1).numpy()
+                )
+            audio = np.concatenate(parts, axis=0) if parts else np.zeros(0, dtype=np.float32)
         return audio.astype(np.float32)
+
+    def _detect_songs_chunked(self, wav: np.ndarray, chunk_sec: float = 60.0) -> List[Tuple[float, float]]:
+        """Memory-safe chunked song detection supporting 3+ hour anime movie tracks."""
+        c_samp = int(round(chunk_sec * self.sr))
+        intervals: List[Tuple[float, float]] = []
+        for pos in range(0, wav.size, c_samp):
+            sl = wav[pos : pos + c_samp]
+            if sl.size < self.sr * 2:
+                continue
+            off = pos / float(self.sr)
+            rep = self.song_detector.analyze(torch.from_numpy(sl))
+            for s, e in rep.song_intervals_sec:
+                intervals.append((round(off + s, 3), round(off + e, 3)))
+        return intervals
+
+    def _auto_transcribe_slice(self, ja_slice: np.ndarray, hi_slice: np.ndarray) -> Tuple[str, str]:
+        """Automatically transcribe JA & HI slices using CARBON ConformerASR or local Whisper if enabled."""
+        ja_t, hi_t = "", ""
+        if self.carbon_system is not None:
+            dev = next(self.carbon_system.parameters()).device
+            jm = self.carbon_system.dsp.wav_to_mel(torch.from_numpy(ja_slice).unsqueeze(0).to(dev))
+            hm = self.carbon_system.dsp.wav_to_mel(torch.from_numpy(hi_slice).unsqueeze(0).to(dev))
+            j_txts, _, _, _ = self.carbon_system.conformer_asr.transcribe_japanese(jm, self.carbon_system.processor)
+            h_txts, _ = self.carbon_system.conformer_asr.transcribe_hindi(hm, self.carbon_system.processor)
+            ja_t = j_txts[0] if j_txts else ""
+            hi_t = h_txts[0] if h_txts else ""
+            return ja_t, hi_t
+
+        if self.auto_whisper:
+            if self._whisper_model is None:
+                try:
+                    from faster_whisper import WhisperModel  # type: ignore
+                    self._whisper_model = ("faster", WhisperModel("small", compute_type="int8"))
+                except Exception:
+                    self._whisper_model = ("none", None)
+            kind, mdl = self._whisper_model
+            if kind == "faster" and mdl is not None:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tj, tempfile.NamedTemporaryFile(
+                    suffix=".wav", delete=True
+                ) as th:
+                    sf.write(tj.name, ja_slice, self.sr)
+                    sf.write(th.name, hi_slice, self.sr)
+                    segs_j, _ = mdl.transcribe(tj.name, language="ja")
+                    segs_h, _ = mdl.transcribe(th.name, language="hi")
+                    ja_t = " ".join(s.text.strip() for s in segs_j).strip()
+                    hi_t = " ".join(s.text.strip() for s in segs_h).strip()
+        return ja_t, hi_t
 
     def _estimate_global_sync_offset_samples(self, ja: np.ndarray, hi: np.ndarray) -> int:
         """
@@ -361,15 +451,39 @@ class EpisodeDualTrackIngestor:
         series_prefix: str = "anime",
     ) -> Tuple[List[DubbingManifestEntry], EpisodeIngestionSummary]:
         ep_id = episode_id or episode_dir.name
-        ja_path = episode_dir / "ja_vocals.wav"
-        hi_path = episode_dir / "hi_vocals.wav"
-        if not ja_path.exists() or not hi_path.exists():
+        ja_path = self._resolve_track_path(
+            episode_dir, ("ja_vocals.wav", "ja_audio.wav", "ja.wav", "ja_vocals.mp3", "ja_vocals.flac", "ja_audio.mp3")
+        )
+        hi_path = self._resolve_track_path(
+            episode_dir, ("hi_vocals.wav", "hi_audio.wav", "hi.wav", "hi_vocals.mp3", "hi_vocals.flac", "hi_audio.mp3")
+        )
+        if ja_path is None or hi_path is None:
             raise FileNotFoundError(
-                f"Episode folder {episode_dir} must contain both 'ja_vocals.wav' and 'hi_vocals.wav'"
+                f"Episode folder {episode_dir} must contain both Japanese ('ja_vocals.wav'/'ja_audio.wav') "
+                f"and Hindi ('hi_vocals.wav'/'hi_audio.wav') tracks"
             )
 
         ja_full = self._load_mono_24k(ja_path)
         hi_full = self._load_mono_24k(hi_path)
+
+        bgm_full: Optional[np.ndarray] = None
+        if (episode_dir / "bgm_sfx.wav").exists():
+            bgm_full = self._load_mono_24k(episode_dir / "bgm_sfx.wav")
+
+        # 0. Automatic Streaming Neural Noise & BGM Removal (when residual noise/BGM floor is detected!)
+        if self.denoise_tracks:
+            hop_chk = 2400
+            n_chk = max(1, ja_full.size // hop_chk)
+            ja_floor = float(np.percentile(np.sqrt(np.mean(ja_full[: n_chk * hop_chk].reshape(n_chk, hop_chk) ** 2, axis=-1)), 20))
+            hi_floor = float(np.percentile(np.sqrt(np.mean(hi_full[: n_chk * hop_chk].reshape(n_chk, hop_chk) ** 2, axis=-1)), 20))
+            if ja_floor > 0.004:
+                ja_clean_t, ja_bgm_t = self.denoiser.separate_long_wav(torch.from_numpy(ja_full))
+                ja_full = ja_clean_t.numpy()
+                if bgm_full is None:
+                    bgm_full = ja_bgm_t.numpy()
+            if hi_floor > 0.004:
+                hi_clean_t, _ = self.denoiser.separate_long_wav(torch.from_numpy(hi_full))
+                hi_full = hi_clean_t.numpy()
 
         # 1. Align global broadcast offset between JA and HI episode masters
         offset_samp = self._estimate_global_sync_offset_samples(ja_full, hi_full)
@@ -377,18 +491,18 @@ class EpisodeDualTrackIngestor:
             hi_full = hi_full[offset_samp:]
         elif offset_samp < 0:
             ja_full = ja_full[-offset_samp:]
+            if bgm_full is not None and bgm_full.size > -offset_samp:
+                bgm_full = bgm_full[-offset_samp:]
         common_len = min(ja_full.size, hi_full.size)
         ja_full = ja_full[:common_len]
         hi_full = hi_full[:common_len]
+        if bgm_full is not None:
+            bgm_full = bgm_full[:common_len]
 
-        bgm_full: Optional[np.ndarray] = None
-        if (episode_dir / "bgm_sfx.wav").exists():
-            bgm_full = self._load_mono_24k(episode_dir / "bgm_sfx.wav")[:common_len]
-
-        # 2. Detect & mask out any remaining OP / ED / Insert-Song intervals on BOTH tracks!
-        ja_song = self.song_detector.analyze(torch.from_numpy(ja_full))
-        hi_song = self.song_detector.analyze(torch.from_numpy(hi_full))
-        all_song_intervals = sorted(ja_song.song_intervals_sec + hi_song.song_intervals_sec)
+        # 2. Memory-safe 60s chunked OP / ED / Insert-Song detection (supports 3+ hour anime movies!)
+        ja_song_ivs = self._detect_songs_chunked(ja_full)
+        hi_song_ivs = self._detect_songs_chunked(hi_full)
+        all_song_intervals = sorted(ja_song_ivs + hi_song_ivs)
 
         hop = 240  # 10ms frame
         n_frames = common_len // hop
@@ -403,7 +517,6 @@ class EpisodeDualTrackIngestor:
 
         # 3. Joint Dual-Track VAD: active where EITHER track speaks AND NOT in a song!
         active = ((ja_rms > 0.012) | (hi_rms > 0.012)) & (~song_mask)
-        # Bridge short intra-phrase consonant/word gaps <= 24 frames (240ms)
         bridged = active.copy()
         gap_start = None
         for idx, val in enumerate(active):
@@ -423,7 +536,6 @@ class EpisodeDualTrackIngestor:
                 isl_s = idx
             elif not val and in_isl:
                 in_isl = False
-                # Add 80ms lead-in/lead-out breath cushion
                 t0 = max(0.0, (isl_s - 8) * 0.01)
                 t1 = min(common_len / float(self.sr), (idx + 8) * 0.01)
                 if t1 - t0 >= MIN_SEGMENT_SEC:
@@ -434,12 +546,10 @@ class EpisodeDualTrackIngestor:
             if t1 - t0 >= MIN_SEGMENT_SEC:
                 raw_islands.append((t0, t1))
 
-        # Split speaker changes & long monologues
         candidate_windows: List[Tuple[float, float]] = []
         for s_t, e_t in raw_islands:
             candidate_windows.extend(self._split_on_speaker_changes_or_max_len(ja_full, hi_full, s_t, e_t))
 
-        # Load optional subtitles (.srt / .ass)
         ja_cues: List[SubtitleCue] = []
         hi_cues: List[SubtitleCue] = []
         for ext in (".srt", ".ass", ".vtt"):
@@ -451,13 +561,11 @@ class EpisodeDualTrackIngestor:
                 hi_cues = parse_srt_or_ass(episode_dir / f"hi_subs{ext}")
                 break
 
-        # Prepare output directories
         (output_dataset_dir / "ja_vocals" / ep_id).mkdir(parents=True, exist_ok=True)
         (output_dataset_dir / "hi_vocals" / ep_id).mkdir(parents=True, exist_ok=True)
         if bgm_full is not None:
             (output_dataset_dir / "bgm_sfx" / ep_id).mkdir(parents=True, exist_ok=True)
 
-        # Optional episode video ROI extraction
         video_frames_dir: Optional[Path] = None
         tmp_vid_dir: Optional[Path] = None
         if (episode_dir / "video.mp4").exists():
@@ -493,14 +601,12 @@ class EpisodeDualTrackIngestor:
                 ja_slice = ja_full[i0:i1]
                 hi_slice = hi_full[i0:i1]
 
-                # Sanity gate: BOTH Japanese and Hindi must contain active speech in this window!
                 ja_r = float(np.sqrt(np.mean(ja_slice * ja_slice)))
                 hi_r = float(np.sqrt(np.mean(hi_slice * hi_slice)))
                 if ja_r < 0.008 or hi_r < 0.008:
                     skipped_unaligned += 1
                     continue
 
-                # Scene continuity detection: gap > 4.0s starts a new scene!
                 if prev_end > 0.0 and (s_sec - prev_end) > 4.0:
                     scene_idx += 1
                     turn_in_scene = 0
@@ -555,8 +661,12 @@ class EpisodeDualTrackIngestor:
                         roi_rel = f"anime_rois/{ep_id}/{seg_id}.pt"
                         torch.save(torch.stack(crops, dim=0), str(output_dataset_dir / roi_rel))
 
-                ja_txt = match_subtitle_window(ja_cues, s_sec, e_sec) or f"[{ep_id}:{s_sec:.2f}-{e_sec:.2f}]"
-                hi_txt = match_subtitle_window(hi_cues, s_sec, e_sec) or "Abhi dekho, hum ready hain!"
+                ja_txt = match_subtitle_window(ja_cues, s_sec, e_sec)
+                hi_txt = match_subtitle_window(hi_cues, s_sec, e_sec)
+                if not ja_txt or not hi_txt:
+                    auto_j, auto_h = self._auto_transcribe_slice(ja_slice, hi_slice)
+                    ja_txt = ja_txt or auto_j
+                    hi_txt = hi_txt or auto_h
 
                 has_latin = any("a" <= c.lower() <= "z" for c in hi_txt)
                 has_deva = any("\u0900" <= c <= "\u097f" for c in hi_txt)
@@ -614,7 +724,15 @@ class EpisodeDualTrackIngestor:
             [
                 d
                 for d in raw_root.iterdir()
-                if d.is_dir() and (d / "ja_vocals.wav").exists() and (d / "hi_vocals.wav").exists()
+                if d.is_dir()
+                and self._resolve_track_path(
+                    d, ("ja_vocals.wav", "ja_audio.wav", "ja.wav", "ja_vocals.mp3", "ja_vocals.flac", "ja_audio.mp3")
+                )
+                is not None
+                and self._resolve_track_path(
+                    d, ("hi_vocals.wav", "hi_audio.wav", "hi.wav", "hi_vocals.mp3", "hi_vocals.flac", "hi_audio.mp3")
+                )
+                is not None
             ]
         )
         all_ep_entries: List[List[DubbingManifestEntry]] = []

@@ -196,7 +196,7 @@ class HinglishProcessor:
     schwa-deletion rules, and syllable/viseme planner.
     """
 
-    def __init__(self, src_vocab_size: int = 512, tgt_vocab_size: int = 768) -> None:
+    def __init__(self, src_vocab_size: int = 640, tgt_vocab_size: int = 768) -> None:
         self.src_vocab_size = src_vocab_size
         self.tgt_vocab_size = tgt_vocab_size
 
@@ -222,7 +222,7 @@ class HinglishProcessor:
             "fight", "energy", "target", "secret", "limit", "final", "promise", "please",
             "okay", "yaar", "bilkul", "dekho", "suno", "bhaago", "chalo", "khatam", "pata",
             "kyun", "kaise", "kab", "kaun", "kuch", "sab", "bahut", "zyada", "thoda",
-            "mera", "meri", "mere", "tumhara", "tumhari", "uska", "apना", "apna", "apni",
+            "mera", "meri", "mere", "tumhara", "tumhari", "uska", "apna", "apni",
             "ek", "do", "aur", "lekin", "par", "agar", "toh", "bhi", "hi", "se", "ko", "mein", "pe",
         ]
 
@@ -239,12 +239,30 @@ class HinglishProcessor:
             self._add_tgt_tok(f"<extra_{len(self.tgt_token_to_id)}>")
         self.id_to_tgt_token: Dict[int, str] = {v: k for k, v in self.tgt_token_to_id.items()}
 
-        # Source vocabulary: special tokens + UTF-8 byte fallback (covers 100% of Kanji/Kana/Punctuation)
+        # Source Japanese vocabulary: special tokens + UTF-8 byte fallback + Atomic Kana & Core Anime Kanji!
         self.src_token_to_id: Dict[str, int] = {}
         for tok in self.special_tokens:
-            self.src_token_to_id[tok] = len(self.src_token_to_id)
+            if len(self.src_token_to_id) < self.src_vocab_size:
+                self.src_token_to_id[tok] = len(self.src_token_to_id)
         for b in range(256):
-            self.src_token_to_id[f"<byte:{b}>"] = len(self.src_token_to_id)
+            if len(self.src_token_to_id) < self.src_vocab_size:
+                self.src_token_to_id[f"<byte:{b}>"] = len(self.src_token_to_id)
+
+        # Atomic Hiragana + Katakana + Punctuation + High-Frequency Anime Kanji for fast CTC Speech Recognition!
+        ja_atomic_chars: List[str] = (
+            [chr(c) for c in range(0x3041, 0x3097)]   # Hiragana ぁ..ん (86)
+            + [chr(c) for c in range(0x30A1, 0x30FB)] # Katakana ァ..ヺ (90)
+            + ["ー", "！", "？", "、", "。", "…", "「", "」", " ", "!"]
+            + list(
+                "待何俺君私僕今行来見聞言思知戦逃守勝負力強弱危信絶対無理隊長世界敵仲間本当死生助"
+                "手目心気時人前後上下大小全部一二三先生輩駄悪良早遅高必頼許終始変動止走飛撃斬覚悟"
+                "決定作戦準備完了目標最高秘密約束限界最後希望運命魔法魔王勇者神様兄姉弟妹友恋声名"
+            )
+        )
+        for ch in ja_atomic_chars:
+            if ch not in self.src_token_to_id and len(self.src_token_to_id) < self.src_vocab_size:
+                self.src_token_to_id[ch] = len(self.src_token_to_id)
+
         while len(self.src_token_to_id) < self.src_vocab_size:
             self.src_token_to_id[f"<src_extra_{len(self.src_token_to_id)}>"] = len(self.src_token_to_id)
         self.id_to_src_token: Dict[int, str] = {v: k for k, v in self.src_token_to_id.items()}
@@ -264,6 +282,53 @@ class HinglishProcessor:
     @property
     def eos_id(self) -> int:
         return 2
+
+    def _encode_ja_chars_or_bytes(self, text: str, max_tokens: int) -> List[int]:
+        out: List[int] = []
+        for ch in text:
+            if len(out) >= max_tokens:
+                break
+            if ch in self.src_token_to_id:
+                out.append(self.src_token_to_id[ch])
+            else:
+                for b in ch.encode("utf-8"):
+                    if len(out) >= max_tokens:
+                        break
+                    out.append(self.src_token_to_id[f"<byte:{b}>"])
+        return out
+
+    def encode_japanese_ctc(self, ja_text: str, max_len: int = 192) -> List[int]:
+        """Encode pure Japanese transcript into non-blank atomic Kana/Kanji/Byte token IDs for Conformer-CTC."""
+        cleaned = ja_text.strip()
+        if not cleaned:
+            return []
+        return [tid for tid in self._encode_ja_chars_or_bytes(cleaned, max_len) if tid != 0]
+
+    def decode_japanese_tokens(self, token_ids: Sequence[int]) -> str:
+        """Losslessly decode Japanese token IDs (atomic Kana/Kanji + UTF-8 byte fallback) into string."""
+        out_parts: List[str] = []
+        byte_buf = bytearray()
+
+        def flush_bytes() -> None:
+            if byte_buf:
+                out_parts.append(byte_buf.decode("utf-8", errors="ignore"))
+                byte_buf.clear()
+
+        for idx in token_ids:
+            tok = self.id_to_src_token.get(int(idx), "")
+            if not tok or tok in ("<pad>", "<bos>", "<unk>", "<sep>"):
+                continue
+            if tok == "<eos>":
+                break
+            if tok.startswith("<byte:") and tok.endswith(">"):
+                byte_buf.append(int(tok[6:-1]))
+            elif tok.startswith("<") and tok.endswith(">"):
+                continue
+            else:
+                flush_bytes()
+                out_parts.append(tok)
+        flush_bytes()
+        return "".join(out_parts).strip()
 
     def encode_japanese_source(
         self,
@@ -287,17 +352,19 @@ class HinglishProcessor:
             self.src_token_to_id[syl_tok],
         ]
         if scene_context.strip():
-            ctx_bytes = scene_context.strip().encode("utf-8")[-64:]
-            for b in ctx_bytes:
-                ids.append(self.src_token_to_id[f"<byte:{b}>"])
+            ctx_ids = self._encode_ja_chars_or_bytes(scene_context.strip()[-48:], 48)
+            ids.extend(ctx_ids)
             ids.append(self.src_token_to_id["<sep>"])
 
-        for b in ja_text.strip().encode("utf-8"):
-            if len(ids) >= max_len - 1:
-                break
-            ids.append(self.src_token_to_id[f"<byte:{b}>"])
+        rem = max(0, max_len - len(ids) - 1)
+        ids.extend(self._encode_ja_chars_or_bytes(ja_text.strip(), rem))
         ids.append(self.eos_id)
         return ids
+
+    def encode_hinglish_ctc(self, text: str, max_len: int = 192) -> List[int]:
+        """Encode Hindi/Hinglish speech transcript into non-blank target IDs for Bilingual Conformer-CTC."""
+        full = self.encode_hinglish_target(text, max_len=max_len + 2)
+        return [tid for tid in full if tid not in (self.pad_id, self.bos_id, self.eos_id)]
 
     def encode_hinglish_target(self, text: str, max_len: int = 256) -> List[int]:
         """Hybrid word-piece + UTF-8 byte lossless encoding for Hindi/Hinglish script."""

@@ -12,6 +12,9 @@ struct ExportedTokenizerMeta {
     phoneme_to_viseme: HashMap<String, usize>,
     viseme_aperture_target: Vec<f32>,
     english_dub_lexicon: HashMap<String, Vec<String>>,
+    src_token_to_id: HashMap<String, usize>,
+    tgt_token_to_id: HashMap<String, usize>,
+    emotion_tags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +31,10 @@ pub struct HinglishRustTokenizer {
     pub phoneme_to_viseme: HashMap<String, usize>,
     pub viseme_aperture: Vec<f32>,
     pub english_lexicon: HashMap<String, Vec<String>>,
+    pub src_token_to_id: HashMap<String, usize>,
+    pub id_to_src_token: HashMap<usize, String>,
+    pub id_to_tgt_token: HashMap<usize, String>,
+    pub emotion_tags: Vec<String>,
 }
 
 impl HinglishRustTokenizer {
@@ -41,12 +48,180 @@ impl HinglishRustTokenizer {
         for (i, p) in meta.phoneme_inventory.iter().enumerate() {
             phoneme_to_id.insert(p.clone(), i);
         }
+        let id_to_src_token: HashMap<usize, String> = meta
+            .src_token_to_id
+            .iter()
+            .map(|(k, &v)| (v, k.clone()))
+            .collect();
+        let id_to_tgt_token: HashMap<usize, String> = meta
+            .tgt_token_to_id
+            .iter()
+            .map(|(k, &v)| (v, k.clone()))
+            .collect();
+
         Ok(Self {
             phoneme_to_id,
             phoneme_to_viseme: meta.phoneme_to_viseme,
             viseme_aperture: meta.viseme_aperture_target,
             english_lexicon: meta.english_dub_lexicon,
+            src_token_to_id: meta.src_token_to_id,
+            id_to_src_token,
+            id_to_tgt_token,
+            emotion_tags: meta.emotion_tags,
         })
+    }
+
+    pub fn decode_japanese_tokens(&self, token_ids: &[usize]) -> String {
+        let mut out = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let flush = |buf: &mut Vec<u8>, acc: &mut String| {
+            if !buf.is_empty() {
+                acc.push_str(&String::from_utf8_lossy(buf));
+                buf.clear();
+            }
+        };
+
+        for &idx in token_ids {
+            let Some(tok) = self.id_to_src_token.get(&idx) else {
+                continue;
+            };
+            if matches!(tok.as_str(), "<pad>" | "<bos>" | "<unk>" | "<sep>") {
+                continue;
+            }
+            if tok == "<eos>" {
+                break;
+            }
+            if let Some(inner) = tok.strip_prefix("<byte:").and_then(|s| s.strip_suffix('>')) {
+                if let Ok(b) = inner.parse::<u8>() {
+                    byte_buf.push(b);
+                }
+            } else if tok.starts_with('<') && tok.ends_with('>') {
+                continue;
+            } else {
+                flush(&mut byte_buf, &mut out);
+                out.push_str(tok);
+            }
+        }
+        flush(&mut byte_buf, &mut out);
+        out.trim().to_string()
+    }
+
+    fn encode_ja_chars_or_bytes(&self, text: &str, max_tokens: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for ch in text.chars() {
+            if out.len() >= max_tokens {
+                break;
+            }
+            let s = ch.to_string();
+            if let Some(&tid) = self.src_token_to_id.get(&s) {
+                out.push(tid);
+            } else {
+                let mut b_arr = [0u8; 4];
+                for &b in ch.encode_utf8(&mut b_arr).as_bytes() {
+                    if out.len() >= max_tokens {
+                        break;
+                    }
+                    if let Some(&btid) = self.src_token_to_id.get(&format!("<byte:{}>", b)) {
+                        out.push(btid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn encode_japanese_source(
+        &self,
+        ja_text: &str,
+        syllable_budget: usize,
+        style: &str,
+        emotion: &str,
+        scene_context: &str,
+        max_len: usize,
+    ) -> Vec<usize> {
+        let syl_c = syllable_budget.clamp(1, 64);
+        let style_key = format!("<style:{}>", style);
+        let style_id = *self
+            .src_token_to_id
+            .get(&style_key)
+            .or_else(|| self.src_token_to_id.get("<style:natural_hinglish>"))
+            .unwrap_or(&1);
+        let emo_key = format!("<emo:{}>", emotion);
+        let emo_id = *self
+            .src_token_to_id
+            .get(&emo_key)
+            .or_else(|| self.src_token_to_id.get("<emo:neutral>"))
+            .unwrap_or(&1);
+        let syl_id = *self
+            .src_token_to_id
+            .get(&format!("<syl:{}>", syl_c))
+            .unwrap_or(&1);
+
+        let mut ids = vec![1usize, style_id, emo_id, syl_id];
+        let ctx_trim = scene_context.trim();
+        if !ctx_trim.is_empty() {
+            let tail: String = ctx_trim
+                .chars()
+                .rev()
+                .take(48)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            ids.extend(self.encode_ja_chars_or_bytes(&tail, 48));
+            if let Some(&sep_id) = self.src_token_to_id.get("<sep>") {
+                ids.push(sep_id);
+            }
+        }
+        let rem = max_len.saturating_sub(ids.len() + 1);
+        ids.extend(self.encode_ja_chars_or_bytes(ja_text.trim(), rem));
+        ids.push(2usize); // <eos>
+        ids
+    }
+
+    pub fn decode_hinglish_tokens(&self, token_ids: &[usize]) -> String {
+        let mut out_parts: Vec<String> = Vec::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let flush = |buf: &mut Vec<u8>, parts: &mut Vec<String>| {
+            if !buf.is_empty() {
+                parts.push(String::from_utf8_lossy(buf).to_string());
+                buf.clear();
+            }
+        };
+
+        for &idx in token_ids {
+            let Some(tok) = self.id_to_tgt_token.get(&idx) else {
+                continue;
+            };
+            if matches!(tok.as_str(), "<pad>" | "<bos>") {
+                continue;
+            }
+            if tok == "<eos>" {
+                break;
+            }
+            if let Some(inner) = tok.strip_prefix("<byte:").and_then(|s| s.strip_suffix('>')) {
+                if let Ok(b) = inner.parse::<u8>() {
+                    byte_buf.push(b);
+                }
+            } else if let Some(word) = tok.strip_prefix('▁') {
+                flush(&mut byte_buf, &mut out_parts);
+                if let Some(last) = out_parts.last() {
+                    if !last.ends_with(' ') {
+                        out_parts.push(" ".to_string());
+                    }
+                }
+                out_parts.push(word.to_string());
+            } else if !tok.starts_with('<') {
+                flush(&mut byte_buf, &mut out_parts);
+                out_parts.push(tok.clone());
+            }
+        }
+        flush(&mut byte_buf, &mut out_parts);
+        out_parts
+            .join("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn is_vowel(ph: &str) -> bool {

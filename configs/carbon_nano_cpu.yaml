@@ -9,6 +9,13 @@ dsp:
   fmax: 11800.0
   f0_min: 65.0
   f0_max: 950.0
+denoiser:
+  mel_channels: 80
+  n_fft: 960
+  hidden_dim: 48
+  num_layers: 2
+  chunk_sec: 20.0
+  overlap_sec: 2.0
 speaker_vault:
   mel_channels: 80
   hidden_dim: 96
@@ -17,7 +24,15 @@ speaker_vault:
   num_emotion_archetypes: 8
   num_layers: 2
   ema_momentum: 0.85
-  similarity_threshold: 0.78
+  similarity_threshold: 0.76
+asr:
+  mel_channels: 80
+  d_model: 96
+  n_heads: 4
+  num_layers: 2
+  conv_kernel_size: 15
+  ffn_mult: 4
+  dropout: 0.1
 anime_vision:
   roi_size: 48
   num_flap_classes: 5
@@ -25,7 +40,7 @@ anime_vision:
   retarget_channels: 32
   video_fps: 24.0
 script_adapter:
-  src_vocab_size: 512
+  src_vocab_size: 640
   tgt_vocab_size: 768
   d_model: 96
   n_heads: 4

@@ -254,6 +254,52 @@ impl Conv1d {
         }
         out
     }
+
+    /// Strided 1D convolution on [in_ch, t_len] -> ([out_ch, t_out], t_out) matching PyTorch Conv1d.
+    pub fn forward_strided(&self, x: &[f32], t_len: usize, stride: usize) -> (Vec<f32>, usize) {
+        let st = stride.max(1);
+        if st == 1 {
+            return (self.forward(x, t_len), t_len);
+        }
+        let eff_k = self.dilation * (self.kernel_size - 1) + 1;
+        let padded = t_len + 2 * self.padding;
+        let t_out = if padded >= eff_k {
+            (padded - eff_k) / st + 1
+        } else {
+            1
+        };
+        let mut out = vec![0.0f32; self.out_ch * t_out];
+        let in_per_g = self.in_ch / self.groups;
+        let out_per_g = self.out_ch / self.groups;
+
+        for g in 0..self.groups {
+            for oc_local in 0..out_per_g {
+                let oc = g * out_per_g + oc_local;
+                let b_val = self.bias.as_ref().map_or(0.0, |b| b[oc]);
+                for to in 0..t_out {
+                    out[oc * t_out + to] = b_val;
+                }
+                for ic_local in 0..in_per_g {
+                    let ic = g * in_per_g + ic_local;
+                    let w_slice = &self.weight[(oc * in_per_g + ic_local) * self.kernel_size
+                        ..(oc * in_per_g + ic_local + 1) * self.kernel_size];
+                    let x_ic = &x[ic * t_len..(ic + 1) * t_len];
+                    let o_oc = &mut out[oc * t_out..(oc + 1) * t_out];
+                    for k in 0..self.kernel_size {
+                        let wk = w_slice[k];
+                        let k_off = (k * self.dilation) as isize - (self.padding as isize);
+                        for to in 0..t_out {
+                            let pos = (to * st) as isize + k_off;
+                            if pos >= 0 && (pos as usize) < t_len {
+                                o_oc[to] += wk * x_ic[pos as usize];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (out, t_out)
+    }
 }
 
 pub fn transpose_ct_to_tc(x: &[f32], c_dim: usize, t_len: usize) -> Vec<f32> {
@@ -473,5 +519,119 @@ impl RoPEMultiHeadAttention {
             }
         }
         self.out_proj.forward_seq(&ctx, t_len)
+    }
+
+    /// Causal RoPE self-attention over [T, d_model] -> [T, d_model].
+    pub fn forward_causal(&self, x_tc: &[f32], t_len: usize) -> Vec<f32> {
+        let mut q = self.q_proj.forward_seq(x_tc, t_len);
+        let mut k = self.k_proj.forward_seq(x_tc, t_len);
+        let v = self.v_proj.forward_seq(x_tc, t_len);
+
+        self.apply_rope_inplace(&mut q, t_len);
+        self.apply_rope_inplace(&mut k, t_len);
+
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        let mut ctx = vec![0.0f32; t_len * self.d_model];
+
+        for h in 0..self.n_heads {
+            let h_off = h * self.head_dim;
+            for ti in 0..t_len {
+                let valid_len = ti + 1;
+                let mut scores = vec![0.0f32; valid_len];
+                let mut max_s = f32::NEG_INFINITY;
+                for tj in 0..valid_len {
+                    let mut dot = 0.0f32;
+                    for d in 0..self.head_dim {
+                        dot += q[ti * self.d_model + h_off + d] * k[tj * self.d_model + h_off + d];
+                    }
+                    let s = dot * scale;
+                    scores[tj] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                let inv_d = 1.0 / denom.max(1e-9);
+                for tj in 0..valid_len {
+                    let w = scores[tj] * inv_d;
+                    for d in 0..self.head_dim {
+                        ctx[ti * self.d_model + h_off + d] += w * v[tj * self.d_model + h_off + d];
+                    }
+                }
+            }
+        }
+        self.out_proj.forward_seq(&ctx, t_len)
+    }
+
+    /// Cross-attention (without RoPE, matching DecoderLayer.cross_attn) [Tq, D] x [Tk, D] -> [Tq, D].
+    pub fn forward_cross(&self, q_tc: &[f32], tq: usize, kv_tc: &[f32], tk: usize) -> Vec<f32> {
+        let q = self.q_proj.forward_seq(q_tc, tq);
+        let k = self.k_proj.forward_seq(kv_tc, tk);
+        let v = self.v_proj.forward_seq(kv_tc, tk);
+
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        let mut ctx = vec![0.0f32; tq * self.d_model];
+
+        for h in 0..self.n_heads {
+            let h_off = h * self.head_dim;
+            for ti in 0..tq {
+                let mut scores = vec![0.0f32; tk];
+                let mut max_s = f32::NEG_INFINITY;
+                for tj in 0..tk {
+                    let mut dot = 0.0f32;
+                    for d in 0..self.head_dim {
+                        dot += q[ti * self.d_model + h_off + d] * k[tj * self.d_model + h_off + d];
+                    }
+                    let s = dot * scale;
+                    scores[tj] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                let inv_d = 1.0 / denom.max(1e-9);
+                for tj in 0..tk {
+                    let w = scores[tj] * inv_d;
+                    for d in 0..self.head_dim {
+                        ctx[ti * self.d_model + h_off + d] += w * v[tj * self.d_model + h_off + d];
+                    }
+                }
+            }
+        }
+        self.out_proj.forward_seq(&ctx, tq)
+    }
+}
+
+#[derive(Clone)]
+pub struct SwiGLUFFN {
+    pub w_gate: Linear,
+    pub w_val: Linear,
+    pub w_out: Linear,
+}
+
+impl SwiGLUFFN {
+    pub fn from_store(ws: &WeightStore, prefix: &str) -> Result<Self, String> {
+        Ok(Self {
+            w_gate: Linear::from_store(ws, &format!("{}.w_gate", prefix))?,
+            w_val: Linear::from_store(ws, &format!("{}.w_val", prefix))?,
+            w_out: Linear::from_store(ws, &format!("{}.w_out", prefix))?,
+        })
+    }
+
+    pub fn forward_seq(&self, x_tc: &[f32], t_len: usize) -> Vec<f32> {
+        let mut g = self.w_gate.forward_seq(x_tc, t_len);
+        let v = self.w_val.forward_seq(x_tc, t_len);
+        for i in 0..g.len() {
+            g[i] = silu(g[i]) * v[i];
+        }
+        self.w_out.forward_seq(&g, t_len)
     }
 }

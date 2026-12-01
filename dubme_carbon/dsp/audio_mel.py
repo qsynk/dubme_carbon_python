@@ -173,7 +173,9 @@ class AudioDSP(nn.Module):
         lag_max = min(self.cfg.n_fft // 2 - 1, int(self.cfg.sample_rate / self.cfg.f0_min))
 
         acf_zero = acf[..., 0].clamp(min=1e-8)
-        norm_acf = acf[..., lag_min : lag_max + 1] / acf_zero.unsqueeze(-1)
+        past_first_zero = torch.cummax((acf <= 0.0).int(), dim=-1)[0].bool()
+        norm_acf_full = torch.where(past_first_zero, acf / acf_zero.unsqueeze(-1), torch.full_like(acf, -1.0))
+        norm_acf = norm_acf_full[..., lag_min : lag_max + 1]
         peak_val, peak_idx = torch.max(norm_acf, dim=-1)  # [B, T]
         best_lag = (peak_idx + lag_min).float()
         f0_hz = float(self.cfg.sample_rate) / best_lag

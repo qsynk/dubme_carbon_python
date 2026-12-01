@@ -78,6 +78,7 @@ pub struct RustSpeakerEmotionEncoder {
     emo_frame_proj: Conv1d,
     emo_pool: AttentiveStatsPool,
     emo_query_proj: Linear,
+    emo_classifier: Linear,
     archetype_bank: Vec<f32>,
     num_arch: usize,
     emo_dim: usize,
@@ -122,13 +123,14 @@ impl RustSpeakerEmotionEncoder {
             emo_frame_proj: Conv1d::from_store(ws, "speaker_encoder.emo_frame_proj", 0, 1, 1)?,
             emo_pool: AttentiveStatsPool::from_store(ws, "speaker_encoder.emo_pool", emo_dim)?,
             emo_query_proj: Linear::from_store(ws, "speaker_encoder.emo_query_proj")?,
+            emo_classifier: Linear::from_store(ws, "speaker_encoder.emo_classifier")?,
             archetype_bank: ws.get("speaker_encoder.archetype_bank")?.data.clone(),
             num_arch,
             emo_dim,
         })
     }
 
-    pub fn forward(&self, mel: &[f32], t_len: usize) -> (Vec<f32>, Vec<f32>) {
+    pub fn forward(&self, mel: &[f32], t_len: usize) -> (Vec<f32>, Vec<f32>, usize) {
         let n_mels = mel.len() / t_len.max(1);
         let mut frame_en = vec![0.0f32; t_len];
         for t in 0..t_len {
@@ -146,6 +148,7 @@ impl RustSpeakerEmotionEncoder {
         let w_sum = vw.iter().sum::<f32>().max(1e-5);
 
         let mut mel_stats = vec![0.0f32; n_mels * 2];
+        let mut ch_sum = 0.0f32;
         for m in 0..n_mels {
             let row = &mel[m * t_len..(m + 1) * t_len];
             let mean = row.iter().zip(vw.iter()).map(|(v, w)| v * w).sum::<f32>() / w_sum;
@@ -157,6 +160,11 @@ impl RustSpeakerEmotionEncoder {
                 / w_sum;
             mel_stats[m] = mean;
             mel_stats[n_mels + m] = var.max(1e-5).sqrt();
+            ch_sum += mean;
+        }
+        let ch_mean = ch_sum / (n_mels.max(1) as f32);
+        for item in mel_stats.iter_mut().take(n_mels) {
+            *item -= ch_mean;
         }
         let formant_vec = self.spk_formant_skip.forward_vec(&mel_stats);
 
@@ -231,7 +239,17 @@ impl RustSpeakerEmotionEncoder {
         let inv = 1.0 / (var + 1e-5).sqrt();
         let e_emo: Vec<f32> = combined.into_iter().map(|v| (v - mean) * inv).collect();
 
-        (e_spk, e_emo)
+        let emo_logits = self.emo_classifier.forward_vec(&e_emo);
+        let mut best_emo = 0usize;
+        let mut best_ev = f32::NEG_INFINITY;
+        for (i, &v) in emo_logits.iter().enumerate() {
+            if v > best_ev {
+                best_ev = v;
+                best_emo = i;
+            }
+        }
+
+        (e_spk, e_emo, best_emo)
     }
 }
 

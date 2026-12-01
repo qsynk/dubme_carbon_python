@@ -1,4 +1,4 @@
-"""Configuration dataclasses for all CARBON-1 modules, training, and presets."""
+"""Configuration dataclasses for all CARBON-1 Unified Omni-Dubbing modules, training, and presets."""
 
 from __future__ import annotations
 
@@ -22,7 +22,19 @@ class AudioDSPConfig:
 
 
 @dataclass
+class VocalDenoiserConfig:
+    """Expert 0: Streaming Neural Vocal Isolator, BGM/SFX Separator & Denoiser."""
+    mel_channels: int = 80
+    n_fft: int = 960
+    hidden_dim: int = 96
+    num_layers: int = 3
+    chunk_sec: float = 20.0   # Constant-memory O(1) chunk streaming for up to 3+ hour movies!
+    overlap_sec: float = 2.0
+
+
+@dataclass
 class SpeakerVaultConfig:
+    """Expert 1: Disentangled Seiyuu Timbre & Emotion Encoder + Auto Voice Recognition Vault."""
     mel_channels: int = 80
     hidden_dim: int = 192
     speaker_dim: int = 128
@@ -30,11 +42,24 @@ class SpeakerVaultConfig:
     num_emotion_archetypes: int = 8   # Neutral, Genki/Happy, Battle/Angry, Sad, Shock, Whisper, Smug, Panic
     num_layers: int = 4
     ema_momentum: float = 0.85        # Persistent CharacterVoiceVault EMA centroid update
-    similarity_threshold: float = 0.78
+    similarity_threshold: float = 0.76
+
+
+@dataclass
+class ConformerASRConfig:
+    """Expert 2: SOTA Bilingual (Japanese + Hindi/Hinglish) Macaron Conformer-CTC Speech Recognizer."""
+    mel_channels: int = 80
+    d_model: int = 192
+    n_heads: int = 4
+    num_layers: int = 4
+    conv_kernel_size: int = 15
+    ffn_mult: int = 4
+    dropout: float = 0.1
 
 
 @dataclass
 class AnimeVisionConfig:
+    """Expert 3: 2D Anime Mouth-Flap Detector & Cel-Preserving Lip Retargeter."""
     roi_size: int = 64
     num_flap_classes: int = 5         # CLOSED, HALF_OPEN, OPEN, WIDE_SHOUT, CLENCHED_SMILE
     vision_dim: int = 96
@@ -44,7 +69,8 @@ class AnimeVisionConfig:
 
 @dataclass
 class ScriptAdapterConfig:
-    src_vocab_size: int = 512
+    """Expert 4: Multimodal Audio+Text+Speaker+Emotion Hinglish Dubbing Script Creator LM."""
+    src_vocab_size: int = 640
     tgt_vocab_size: int = 768
     d_model: int = 192
     n_heads: int = 4
@@ -58,6 +84,7 @@ class ScriptAdapterConfig:
 
 @dataclass
 class ProsodyPlannerConfig:
+    """Expert 5: Flap-Locked Duration & Speaker-F0-Anchored Prosody Planner."""
     phoneme_vocab_size: int = 160
     num_visemes: int = 12
     d_model: int = 192
@@ -69,17 +96,19 @@ class ProsodyPlannerConfig:
 
 @dataclass
 class AcousticCFMConfig:
+    """Expert 6: 4-Step Optimal-Transport Conditional Flow Matching Acoustic Synthesizer."""
     mel_dim: int = 80
     cond_dim: int = 192
     hidden_dim: int = 192
     num_blocks: int = 4
     n_heads: int = 4
     sigma_min: float = 1e-4
-    default_ode_steps: int = 4        # Fast 4-step Optimal-Transport Midpoint/Euler solver for CPU/Low-GPU
+    default_ode_steps: int = 4        # Fast 4-step Optimal-Transport solver for CPU/Low-GPU
 
 
 @dataclass
 class VocosConfig:
+    """Expert 7: AdaLN-Zero Speaker-Conditioned 24kHz NSF-Fourier Studio Vocoder."""
     mel_dim: int = 80
     hidden_dim: int = 256
     intermediate_dim: int = 512
@@ -93,7 +122,7 @@ class VocosConfig:
 @dataclass
 class CarbonSignConfig:
     """
-    Imperceptible, cut-resistant, SFX-resilient vocal signature watermark.
+    Expert 8: Imperceptible, cut-resistant, SFX-resilient vocal signature watermark.
     32-bit CRC-protected payload + 8-bit Barker preamble = 40 slots.
     Embedded via P=9600 (0.40s @ 24kHz) orthonormal upper-presence comb + neural shaper.
     """
@@ -115,7 +144,9 @@ class CarbonSignConfig:
 class CarbonModelConfig:
     preset_name: str = "carbon_base_lowgpu"
     dsp: AudioDSPConfig = field(default_factory=AudioDSPConfig)
+    denoiser: VocalDenoiserConfig = field(default_factory=VocalDenoiserConfig)
     speaker_vault: SpeakerVaultConfig = field(default_factory=SpeakerVaultConfig)
+    asr: ConformerASRConfig = field(default_factory=ConformerASRConfig)
     anime_vision: AnimeVisionConfig = field(default_factory=AnimeVisionConfig)
     script_adapter: ScriptAdapterConfig = field(default_factory=ScriptAdapterConfig)
     prosody_planner: ProsodyPlannerConfig = field(default_factory=ProsodyPlannerConfig)
@@ -125,12 +156,14 @@ class CarbonModelConfig:
 
     @classmethod
     def nano_cpu(cls) -> "CarbonModelConfig":
-        """Ultra-compact config for fast unit tests, CI smoke training, and ultra-low-power CPUs."""
+        """Ultra-compact omni-config for fast unit tests, CI smoke training, and ultra-low-power CPUs."""
         return cls(
             preset_name="carbon_nano_cpu",
+            denoiser=VocalDenoiserConfig(hidden_dim=48, num_layers=2),
             speaker_vault=SpeakerVaultConfig(hidden_dim=96, speaker_dim=64, emotion_dim=64, num_layers=2),
+            asr=ConformerASRConfig(d_model=96, n_heads=4, num_layers=2, conv_kernel_size=15),
             anime_vision=AnimeVisionConfig(roi_size=48, vision_dim=64, retarget_channels=32),
-            script_adapter=ScriptAdapterConfig(d_model=96, n_heads=4, enc_layers=2, dec_layers=2),
+            script_adapter=ScriptAdapterConfig(src_vocab_size=640, tgt_vocab_size=768, d_model=96, n_heads=4, enc_layers=2, dec_layers=2),
             prosody_planner=ProsodyPlannerConfig(d_model=96, conv_layers=3),
             acoustic_cfm=AcousticCFMConfig(cond_dim=96, hidden_dim=96, num_blocks=3, n_heads=4, default_ode_steps=4),
             vocos=VocosConfig(hidden_dim=128, intermediate_dim=256, speaker_cond_dim=64, num_layers=4),
@@ -139,15 +172,17 @@ class CarbonModelConfig:
 
     @classmethod
     def base_lowgpu(cls) -> "CarbonModelConfig":
-        """Balanced studio config (~11.8M params) running fast on 4GB-8GB GPUs and modern CPUs."""
+        """Balanced studio omni-config (~15M params) running fast on 4GB-8GB GPUs and modern CPUs."""
         return cls(preset_name="carbon_base_lowgpu")
 
     @classmethod
     def studio_500h(cls) -> "CarbonModelConfig":
-        """High-capacity 500-hour studio training config (~79M params)."""
+        """High-capacity 100h-500h studio omni-dubbing training config (~98M params)."""
         return cls(
             preset_name="carbon_studio_500h",
+            denoiser=VocalDenoiserConfig(hidden_dim=192, num_layers=4),
             speaker_vault=SpeakerVaultConfig(hidden_dim=320, speaker_dim=256, emotion_dim=256, num_layers=6),
+            asr=ConformerASRConfig(d_model=384, n_heads=6, num_layers=8, conv_kernel_size=15),
             anime_vision=AnimeVisionConfig(roi_size=96, vision_dim=160, retarget_channels=64),
             script_adapter=ScriptAdapterConfig(
                 src_vocab_size=8192, tgt_vocab_size=12288, d_model=384, n_heads=6, enc_layers=6, dec_layers=6
@@ -174,7 +209,9 @@ class CarbonModelConfig:
         return cls(
             preset_name=raw.get("preset_name", "custom"),
             dsp=AudioDSPConfig(**raw.get("dsp", {})),
+            denoiser=VocalDenoiserConfig(**raw.get("denoiser", {})),
             speaker_vault=SpeakerVaultConfig(**raw.get("speaker_vault", {})),
+            asr=ConformerASRConfig(**raw.get("asr", {})),
             anime_vision=AnimeVisionConfig(**raw.get("anime_vision", {})),
             script_adapter=ScriptAdapterConfig(**raw.get("script_adapter", {})),
             prosody_planner=ProsodyPlannerConfig(**raw.get("prosody_planner", {})),

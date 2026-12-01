@@ -126,7 +126,8 @@ class SeiyuuTimbreEmotionEncoder(nn.Module):
         mel_mean = (mel * voiced_weights).sum(dim=-1) / w_sum
         mel_var = ((mel - mel_mean.unsqueeze(-1)).pow(2) * voiced_weights).sum(dim=-1) / w_sum
         mel_std = torch.sqrt(mel_var.clamp(min=1e-5))
-        formant_vec = self.spk_formant_skip(torch.cat([mel_mean, mel_std], dim=-1))
+        mel_mean_centered = mel_mean - mel_mean.mean(dim=-1, keepdim=True)
+        formant_vec = self.spk_formant_skip(torch.cat([mel_mean_centered, mel_std], dim=-1))
 
         h_s = F.gelu(self.spk_in(mel)) * valid
         for blk in self.spk_blocks:
@@ -196,7 +197,7 @@ class CharacterVoiceVault:
         self,
         speaker_dim: int = 128,
         ema_momentum: float = 0.85,
-        similarity_threshold: float = 0.78,
+        similarity_threshold: float = 0.76,
     ) -> None:
         self.speaker_dim = speaker_dim
         self.ema_momentum = ema_momentum
@@ -270,18 +271,25 @@ class CharacterVoiceVault:
             )
             return hint_character_id, self.profiles[hint_character_id].centroid.to(e_spk.device), sim
 
-        # Otherwise search all remembered voices by cosine similarity
+        # Otherwise search all remembered voices by joint vocal-tract cosine + F0 register confirmation!
         best_id: Optional[str] = None
-        best_sim: float = -1.0
+        best_score: float = -1.0
+        best_raw_sim: float = -1.0
         for cid, prof in self.profiles.items():
             sim = float(torch.dot(query, prof.centroid).item())
-            if sim > best_sim:
-                best_sim = sim
+            if f0_hz is not None and f0_hz > 45.0 and prof.base_f0_hz > 45.0:
+                f0_log_diff = abs(math.log(float(f0_hz) / float(prof.base_f0_hz)))
+                score = sim + 0.08 - 0.30 * f0_log_diff
+            else:
+                score = sim
+            if score > best_score:
+                best_score = score
+                best_raw_sim = sim
                 best_id = cid
 
-        if best_id is not None and best_sim >= self.similarity_threshold and hint_character_id is None:
+        if best_id is not None and best_score >= self.similarity_threshold and hint_character_id is None:
             self.register_or_update(best_id, query, emotion_tag=emotion_tag, e_emo=e_emo, f0_hz=f0_hz)
-            return best_id, self.profiles[best_id].centroid.to(e_spk.device), best_sim
+            return best_id, self.profiles[best_id].centroid.to(e_spk.device), best_raw_sim
 
         new_id = hint_character_id or f"char_{len(self.profiles) + 1:03d}"
         prof = self.register_or_update(new_id, query, emotion_tag=emotion_tag, e_emo=e_emo, f0_hz=f0_hz)

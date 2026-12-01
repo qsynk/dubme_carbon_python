@@ -1,13 +1,15 @@
 from dubme_carbon.pipeline.dubbing_pipeline import (
     AnimeVideoDubbingPipeline,
     CueSegment,
+    LongAudioDubbingReport,
+    TimedDubCueSummary,
     VideoDubbingReport,
-    spectral_vocal_bgm_separate,
 )
 
 __all__ = [
     "CueSegment",
+    "TimedDubCueSummary",
+    "LongAudioDubbingReport",
     "VideoDubbingReport",
     "AnimeVideoDubbingPipeline",
-    "spectral_vocal_bgm_separate",
 ]

@@ -179,10 +179,24 @@ impl AudioDsp {
 
             ifft.process(&mut p_buf);
             let acf0 = (p_buf[0].re / (self.n_fft as f32)).max(1e-8);
+            let mut crossed_zero = false;
+            for lag in 1..lag_min {
+                if p_buf[lag].re <= 0.0 {
+                    crossed_zero = true;
+                    break;
+                }
+            }
             let mut best_val = -1.0f32;
             let mut best_lag = lag_min;
             for lag in lag_min..=lag_max {
-                let v = (p_buf[lag].re / (self.n_fft as f32)) / acf0;
+                let raw_r = p_buf[lag].re / (self.n_fft as f32);
+                if raw_r <= 0.0 {
+                    crossed_zero = true;
+                }
+                if !crossed_zero {
+                    continue;
+                }
+                let v = raw_r / acf0;
                 if v > best_val {
                     best_val = v;
                     best_lag = lag;
@@ -261,6 +275,72 @@ impl AudioDsp {
         let mean_p = if cnt_v > 0 { sum_p / (cnt_v as f32) } else { 0.0 };
         let is_song = (song_frames * 2 >= t_frames && t_frames >= 180) || (mean_p >= 0.56 && t_frames >= 180);
         (is_song, (mean_p * 10000.0).round() / 10000.0)
+    }
+
+    /// Extract sample intervals `(start_sample, end_sample)` of OP/ED/insert songs (>= 1.8s) inside a long window!
+    pub fn detect_song_intervals(&self, wav: &[f32]) -> Vec<(usize, usize)> {
+        if wav.len() < self.n_fft * 4 {
+            return Vec::new();
+        }
+        let (lf0, voiced, log_energy, t_frames) = self.extract_f0_and_energy(wav);
+        if t_frames < 180 {
+            return Vec::new();
+        }
+        let lin_env: Vec<f32> = log_energy.iter().map(|&e| e.exp()).collect();
+        let lag = 20usize;
+        let mut steady = vec![0.0f32; t_frames];
+        for t in lag..t_frames {
+            let v_avg = voiced[t - lag..=t].iter().sum::<f32>() / ((lag + 1) as f32);
+            if v_avg > 0.90 && (lf0[t] - lf0[t - lag]).abs() < 0.025 {
+                steady[t] = 1.0;
+            }
+        }
+        let early_mean = steady[lag..(2 * lag).min(t_frames)].iter().sum::<f32>()
+            / (((2 * lag).min(t_frames) - lag).max(1) as f32);
+        for item in steady.iter_mut().take(lag) {
+            *item = early_mean;
+        }
+
+        let win = 161usize.min(t_frames);
+        let half = win / 2;
+        let mut intervals = Vec::new();
+        let mut in_song = false;
+        let mut s0 = 0usize;
+
+        for t in 0..t_frames {
+            let lo = t.saturating_sub(half);
+            let hi = (t + half).min(t_frames - 1);
+            let span = (hi - lo + 1) as f32;
+            let vd = voiced[lo..=hi].iter().sum::<f32>() / span;
+            let nh = ((steady[lo..=hi].iter().sum::<f32>() / span) / vd.max(0.20)).clamp(0.0, 1.0);
+            let e_mean = lin_env[lo..=hi].iter().sum::<f32>() / span;
+            let e_var = lin_env[lo..=hi]
+                .iter()
+                .map(|&v| (v - e_mean) * (v - e_mean))
+                .sum::<f32>()
+                / span;
+            let env_cv = e_var.max(1e-8).sqrt() / (e_mean + 1e-5);
+            let raw = 3.5 * (vd - 0.80) + 4.5 * (nh - 0.55) + 2.8 * (0.32 - env_cv);
+            let p = if vd > 0.50 {
+                1.0 / (1.0 + (-raw).exp())
+            } else {
+                0.0
+            };
+
+            if p >= 0.56 && !in_song {
+                in_song = true;
+                s0 = t;
+            } else if p < 0.56 && in_song {
+                in_song = false;
+                if t - s0 >= 180 {
+                    intervals.push(((s0 * self.hop_length).min(wav.len()), (t * self.hop_length).min(wav.len())));
+                }
+            }
+        }
+        if in_song && t_frames - s0 >= 180 {
+            intervals.push(((s0 * self.hop_length).min(wav.len()), wav.len()));
+        }
+        intervals
     }
 }
 

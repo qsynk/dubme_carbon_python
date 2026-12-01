@@ -1,6 +1,8 @@
-//! `dubme-carbon-rs`: High-Efficiency Rust Inference & CarbonSign Watermark Engine for CARBON-1.
+//! `dubme-carbon-rs`: High-Efficiency Unified Omni-Dubbing & CarbonSign Engine in Pure Rust.
 
 pub mod acoustic_vocoder;
+pub mod asr_script;
+pub mod denoiser;
 pub mod dsp;
 pub mod nn;
 pub mod pipeline;
@@ -8,7 +10,9 @@ pub mod tokenizer;
 pub mod vault;
 pub mod watermark;
 
-pub use pipeline::{read_wav_mono_f32, write_wav_pcm16, RustCarbonEngine, RustDubbingResult};
+pub use pipeline::{
+    read_wav_mono_f32, write_wav_pcm16, RustCarbonEngine, RustDubbingResult, RustLongDubReport,
+};
 pub use watermark::RustWatermarkReport;
 
 #[cfg(test)]
