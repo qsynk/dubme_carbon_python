@@ -209,6 +209,7 @@ class FlapLockedDurationProsodyPlanner(nn.Module):
         e_emo: torch.Tensor,
         target_mel_lengths: torch.Tensor,
         ja_prosody_3ch: torch.Tensor,
+        spk_base_log_f0: Optional[torch.Tensor] = None,
         video_aperture_frames: Optional[torch.Tensor] = None,
         gt_durations: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
@@ -221,9 +222,11 @@ class FlapLockedDurationProsodyPlanner(nn.Module):
           - e_emo: [B, emotion_dim]
           - target_mel_lengths: [B] exact mel frames per segment
           - ja_prosody_3ch: [B, 3, T_ja] normalized (delta_log_f0, voiced, norm_log_energy) from Japanese audio
+          - spk_base_log_f0: optional [B] speaker baseline log(F0_Hz) preserving exact vocal register!
           - video_aperture_frames: optional [B, T_video] anime mouth-flap openness curve
           - gt_durations: optional [B, L] ground-truth durations during teacher-forced training
         """
+        B = phoneme_ids.shape[0]
         valid_ph = phoneme_ids.ne(0)  # [B, L]
         ph_mask_1d = valid_ph.unsqueeze(1).float()  # [B, 1, L]
         cond = self.cond_proj(torch.cat([e_spk, e_emo], dim=-1))  # [B, d_model]
@@ -246,7 +249,7 @@ class FlapLockedDurationProsodyPlanner(nn.Module):
                 align_corners=False,
             ).squeeze(1)
         else:
-            vid_ap_mel = torch.full((phoneme_ids.shape[0], max_mel_len), 0.5, device=phoneme_ids.device)
+            vid_ap_mel = torch.full((B, max_mel_len), 0.5, device=phoneme_ids.device)
 
         if gt_durations is not None:
             aligned_durs = gt_durations
@@ -279,10 +282,21 @@ class FlapLockedDurationProsodyPlanner(nn.Module):
             p_h = blk(p_h, cond, mask=frame_mask)
 
         prosody_raw = self.prosody_out(p_h) * frame_mask  # [B, 3, T_mel]
-        # pred_log_f0 centered around natural voiced log(195 Hz) ~= 5.27 + learned expressive contour
         pred_voiced_logits = prosody_raw[:, 1, :]
-        pred_voiced_prob = torch.sigmoid(pred_voiced_logits) * frame_mask.squeeze(1)
-        pred_log_f0 = (5.27 + 0.65 * torch.tanh(prosody_raw[:, 0, :])) * (pred_voiced_prob > 0.4).float()
+        # Voicing combines Hindi vowel/voiced phoneme aperture + learned voicing head so vowels are crisply voiced!
+        ph_voiced_prior = (aligned_viseme_ap.squeeze(1) > 0.25).float()
+        pred_voiced_prob = (0.65 * torch.sigmoid(pred_voiced_logits) + 0.35 * ph_voiced_prior) * frame_mask.squeeze(1)
+
+        if spk_base_log_f0 is not None:
+            base_log_f0 = spk_base_log_f0.view(B, 1).to(prosody_raw.dtype)
+        else:
+            base_log_f0 = prosody_raw.new_full((B, 1), 5.22)  # ~185 Hz fallback
+
+        # Anchor pitch on speaker's true vocal register + Japanese dynamic pitch inflections + Hindi intonation!
+        ja_delta_f0 = ja_resampled[:, 0, :].clamp(-0.65, 0.65)
+        pred_log_f0 = (
+            base_log_f0 + 0.50 * ja_delta_f0 + 0.45 * torch.tanh(prosody_raw[:, 0, :])
+        ) * (pred_voiced_prob > 0.38).float()
         pred_log_energy = prosody_raw[:, 2, :]
 
         prosody_bundle = torch.stack([pred_log_f0, pred_voiced_prob, pred_log_energy], dim=1) * frame_mask

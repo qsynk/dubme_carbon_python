@@ -1,4 +1,10 @@
 from dubme_carbon.data.dataset import AnimeDubbingDataset, collate_dubbing_batch
+from dubme_carbon.data.episode_ingestor import (
+    CorpusIngestionReport,
+    EpisodeDualTrackIngestor,
+    EpisodeIngestionSummary,
+    parse_srt_or_ass,
+)
 from dubme_carbon.data.schema import (
     MAX_SEGMENT_SEC,
     MIN_SEGMENT_SEC,
@@ -21,4 +27,8 @@ __all__ = [
     "AnimeDubbingDataset",
     "collate_dubbing_batch",
     "build_synthetic_dubbing_dataset",
+    "EpisodeDualTrackIngestor",
+    "EpisodeIngestionSummary",
+    "CorpusIngestionReport",
+    "parse_srt_or_ass",
 ]

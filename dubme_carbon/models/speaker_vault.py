@@ -73,6 +73,9 @@ class SeiyuuTimbreEmotionEncoder(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.hidden_dim, cfg.speaker_dim),
         )
+        # Direct physical vocal-tract formant stats (mean + std over active voiced frames of 80-mel)
+        # Ensures immediate zero-shot voice differentiation & rapid speaker cloning convergence!
+        self.spk_formant_skip = nn.Linear(cfg.mel_channels * 2, cfg.speaker_dim)
 
         # Emotion & Micro-Prosody branch: captures dynamic pitch/energy bursts, sighs, battle cries
         # Uses instance norm over frequency/channels to strip static vocal-tract timbre!
@@ -114,14 +117,22 @@ class SeiyuuTimbreEmotionEncoder(nn.Module):
         """
         mel: [B, 80, T], mel_mask: optional [B, 1, T]
         """
-        # 1. Timbre stream
-        h_s = F.gelu(self.spk_in(mel))
-        if mel_mask is not None:
-            h_s = h_s * mel_mask
+        # 1. Timbre stream + Voiced Vocal-Tract Formant Anchor
+        valid = mel_mask if mel_mask is not None else torch.ones((mel.shape[0], 1, mel.shape[-1]), device=mel.device, dtype=mel.dtype)
+        frame_energy = mel.mean(dim=1, keepdim=True)  # [B, 1, T]
+        energy_thresh = frame_energy.mean(dim=-1, keepdim=True) - 0.5
+        voiced_weights = torch.sigmoid((frame_energy - energy_thresh) * 2.0) * valid
+        w_sum = voiced_weights.sum(dim=-1).clamp(min=1e-5)  # [B, 1]
+        mel_mean = (mel * voiced_weights).sum(dim=-1) / w_sum
+        mel_var = ((mel - mel_mean.unsqueeze(-1)).pow(2) * voiced_weights).sum(dim=-1) / w_sum
+        mel_std = torch.sqrt(mel_var.clamp(min=1e-5))
+        formant_vec = self.spk_formant_skip(torch.cat([mel_mean, mel_std], dim=-1))
+
+        h_s = F.gelu(self.spk_in(mel)) * valid
         for blk in self.spk_blocks:
-            h_s = blk(h_s, mel_mask)
-        spk_stats, _ = self.spk_pool(h_s, mel_mask)
-        e_spk = F.normalize(self.spk_proj(spk_stats), p=2, dim=-1)
+            h_s = blk(h_s, valid)
+        spk_stats, _ = self.spk_pool(h_s, valid)
+        e_spk = F.normalize(self.spk_proj(spk_stats) + formant_vec, p=2, dim=-1)
 
         # 2. Emotion & prosody stream (instance-normalized to strip static speaker identity)
         h_e = self.emo_in(mel)

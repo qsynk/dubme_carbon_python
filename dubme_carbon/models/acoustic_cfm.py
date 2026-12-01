@@ -128,6 +128,8 @@ class ExpressiveOTCFMAcousticDecoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.prior_mel_head = nn.Conv1d(cfg.cond_dim, cfg.mel_dim, kernel_size=1)
+        # Speaker vocal-tract formant bias shifts the 80-mel prior directly per character voice!
+        self.spk_formant_bias = nn.Linear(speaker_dim, cfg.mel_dim)
         self.estimator = AcousticVectorFieldEstimator(cfg, speaker_dim=speaker_dim, emotion_dim=emotion_dim)
 
     def compute_loss(
@@ -139,11 +141,12 @@ class ExpressiveOTCFMAcousticDecoder(nn.Module):
         frame_mask: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         """
-        Optimal-Transport Conditional Flow Matching loss + Prior Mel anchor loss.
+        Optimal-Transport Conditional Flow Matching loss + Speaker-Anchored Prior Mel loss.
         target_mel: [B, 80, T], acoustic_cond: [B, cond_dim, T], frame_mask: [B, 1, T]
         """
         B = target_mel.shape[0]
-        mu_mel = self.prior_mel_head(acoustic_cond) * frame_mask
+        spk_bias = self.spk_formant_bias(e_spk).unsqueeze(-1)
+        mu_mel = (self.prior_mel_head(acoustic_cond) + spk_bias) * frame_mask
 
         # Prior anchor loss ensures ultra-sharp convergence & high quality at low ODE step counts (N=4)
         denom = (frame_mask.sum() * float(self.cfg.mel_dim)).clamp(min=1.0)
@@ -152,7 +155,7 @@ class ExpressiveOTCFMAcousticDecoder(nn.Module):
         # Sample flow time t ~ Uniform(0, 1) and Gaussian prior centered around mu_mel
         t = torch.rand((B,), device=target_mel.device, dtype=target_mel.dtype)
         z = torch.randn_like(target_mel)
-        x_0 = mu_mel + z  # Prior centered on phoneme formant prediction!
+        x_0 = mu_mel + z  # Prior centered on speaker formant + phoneme prediction!
         sigma_min = self.cfg.sigma_min
 
         t_view = t[:, None, None]
@@ -196,7 +199,8 @@ class ExpressiveOTCFMAcousticDecoder(nn.Module):
         if frame_mask is None:
             frame_mask = torch.ones((B, 1, acoustic_cond.shape[-1]), device=acoustic_cond.device)
 
-        mu_mel = self.prior_mel_head(acoustic_cond) * frame_mask
+        spk_bias = self.spk_formant_bias(e_spk).unsqueeze(-1)
+        mu_mel = (self.prior_mel_head(acoustic_cond) + spk_bias) * frame_mask
         if seed is not None:
             gen = torch.Generator(device=acoustic_cond.device)
             gen.manual_seed(seed)

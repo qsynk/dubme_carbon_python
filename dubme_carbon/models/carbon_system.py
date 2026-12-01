@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from typing import Dict, Optional
 import torch
@@ -38,6 +39,7 @@ from dubme_carbon.text.hinglish_processor import EMOTION_TAGS, HinglishProcessor
 class DubbedSegmentOutput:
     character_id: str
     voice_similarity: float
+    speaker_f0_hz: float
     detected_emotion: str
     syllable_budget: int
     hinglish_script: str
@@ -171,6 +173,8 @@ class CarbonDubbingSystem(nn.Module):
             f0_hz=mean_f0_hz,
         )
         canonical_e_spk = vault_spk_vec.unsqueeze(0).to(device)
+        char_f0_hz = self.voice_vault.profiles[matched_char_id].base_f0_hz
+        spk_base_log_f0 = torch.tensor([math.log(max(65.0, char_f0_hz))], dtype=torch.float32, device=device)
 
         # 2. Extract 2D Anime Mouth-Flap Timeline & Isochronous Syllable Budget
         video_aperture = None
@@ -219,6 +223,7 @@ class CarbonDubbingSystem(nn.Module):
             e_emo=e_emo,
             target_mel_lengths=target_mel_len,
             ja_prosody_3ch=ja_prosody_3ch,
+            spk_base_log_f0=spk_base_log_f0,
             video_aperture_frames=video_aperture,
         )
 
@@ -232,10 +237,11 @@ class CarbonDubbingSystem(nn.Module):
             seed=2026,
         )
 
-        # 6. Reconstruct 24kHz Studio Vocals via CarbonVocos Fourier Neural Vocoder
+        # 6. Reconstruct Speaker-Cloned 24kHz Studio Vocals via CarbonVocos NSF-Fourier Vocoder
         clean_wav = self.vocoder(
             mel=synth_mel,
             log_f0=plan_out["pred_log_f0"],
+            e_spk=canonical_e_spk,
             target_samples=target_samples,
         )  # [1, N_samples]
         # Ensure healthy studio vocal RMS normalization (~ -16 dBFS peak-safe) so quiet untrained priors
@@ -285,6 +291,7 @@ class CarbonDubbingSystem(nn.Module):
         return DubbedSegmentOutput(
             character_id=matched_char_id,
             voice_similarity=round(voice_sim, 4),
+            speaker_f0_hz=round(char_f0_hz, 2),
             detected_emotion=emo_tag,
             syllable_budget=syllable_budget,
             hinglish_script=hinglish_text,

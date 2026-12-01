@@ -55,6 +55,7 @@ vocos:
   mel_dim: 80
   hidden_dim: 512
   intermediate_dim: 1536
+  speaker_cond_dim: 256
   num_layers: 8
   n_fft: 960
   hop_length: 240

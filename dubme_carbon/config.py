@@ -83,6 +83,7 @@ class VocosConfig:
     mel_dim: int = 80
     hidden_dim: int = 256
     intermediate_dim: int = 512
+    speaker_cond_dim: int = 128
     num_layers: int = 6
     n_fft: int = 960
     hop_length: int = 240
@@ -94,20 +95,19 @@ class CarbonSignConfig:
     """
     Imperceptible, cut-resistant, SFX-resilient vocal signature watermark.
     32-bit CRC-protected payload + 8-bit Barker preamble = 40 slots.
-    At 10ms hop (240 samples @ 24kHz), one full 40-bit ring takes 0.40s,
-    so any >=0.45s cut vocal slice contains the full cyclic signature!
+    Embedded via P=9600 (0.40s @ 24kHz) orthonormal upper-presence comb + neural shaper.
     """
     sample_rate: int = 24000
     n_fft: int = 960
     hop_length: int = 240
-    band_bin_start: int = 26          # ~650 Hz (robust vocal formant band, above bass explosions)
-    band_bin_end: int = 154           # ~3850 Hz (survives MP3/AAC/16kHz resampling & EQ)
-    preamble_bits: Tuple[int, ...] = (1, 1, 1, 0, 0, 1, 0, 1)  # 8-bit sharp autocorrelation Barker-like sync
+    band_bin_start: int = 26
+    band_bin_end: int = 154
+    preamble_bits: Tuple[int, ...] = (1, 1, 1, 0, 0, 1, 0, 1)
     magic_byte: int = 0xCB            # 'CB' = Carbon signature magic header
     model_version: int = 1            # 4-bit version
     default_signature_id: int = 0x7A3 # 12-bit project/generation ID
     hidden_dim: int = 96
-    embed_strength: float = 0.085     # Calibrated under Bark psychoacoustic mask for ~38-42 dB SNR
+    embed_strength: float = 0.085     # Calibrated under psychoacoustic mask for ~31-35 dB SNR
     seed: int = 20261201
 
 
@@ -133,18 +133,18 @@ class CarbonModelConfig:
             script_adapter=ScriptAdapterConfig(d_model=96, n_heads=4, enc_layers=2, dec_layers=2),
             prosody_planner=ProsodyPlannerConfig(d_model=96, conv_layers=3),
             acoustic_cfm=AcousticCFMConfig(cond_dim=96, hidden_dim=96, num_blocks=3, n_heads=4, default_ode_steps=4),
-            vocos=VocosConfig(hidden_dim=128, intermediate_dim=256, num_layers=4),
+            vocos=VocosConfig(hidden_dim=128, intermediate_dim=256, speaker_cond_dim=64, num_layers=4),
             watermark=CarbonSignConfig(hidden_dim=64),
         )
 
     @classmethod
     def base_lowgpu(cls) -> "CarbonModelConfig":
-        """Balanced studio config (<45M params) running fast on 4GB-8GB GPUs and modern CPUs."""
+        """Balanced studio config (~11.8M params) running fast on 4GB-8GB GPUs and modern CPUs."""
         return cls(preset_name="carbon_base_lowgpu")
 
     @classmethod
     def studio_500h(cls) -> "CarbonModelConfig":
-        """High-capacity 500-hour studio training config (~135M params)."""
+        """High-capacity 500-hour studio training config (~79M params)."""
         return cls(
             preset_name="carbon_studio_500h",
             speaker_vault=SpeakerVaultConfig(hidden_dim=320, speaker_dim=256, emotion_dim=256, num_layers=6),
@@ -154,7 +154,7 @@ class CarbonModelConfig:
             ),
             prosody_planner=ProsodyPlannerConfig(d_model=384, conv_layers=6),
             acoustic_cfm=AcousticCFMConfig(cond_dim=384, hidden_dim=384, num_blocks=8, n_heads=6, default_ode_steps=6),
-            vocos=VocosConfig(hidden_dim=512, intermediate_dim=1536, num_layers=8),
+            vocos=VocosConfig(hidden_dim=512, intermediate_dim=1536, speaker_cond_dim=256, num_layers=8),
             watermark=CarbonSignConfig(hidden_dim=128),
         )
 

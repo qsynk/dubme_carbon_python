@@ -32,6 +32,7 @@ dev = [
 [project.scripts]
 carbon-train = "scripts.train:main"
 carbon-validate-dataset = "scripts.validate_dataset:main"
+carbon-ingest-episodes = "scripts.ingest_episodes:main"
 carbon-export-rust = "scripts.export_to_rust:main"
 carbon-dub = "scripts.dub_video:main"
 

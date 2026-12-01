@@ -104,8 +104,14 @@ impl RustVoiceVault {
     }
 
     /// Recall an existing remembered character voice or register a new persistent slot!
-    pub fn match_or_remember(&mut self, query_spk: &[f32], hint_id: Option<&str>) -> (String, Vec<f32>, f32) {
+    pub fn match_or_remember(
+        &mut self,
+        query_spk: &[f32],
+        hint_id: Option<&str>,
+        detected_f0_hz: Option<f32>,
+    ) -> (String, Vec<f32>, f32, f32) {
         let q = l2_normalize(query_spk);
+        let init_f0 = detected_f0_hz.filter(|&f| f > 45.0).unwrap_or(185.0);
 
         if let Some(hid) = hint_id {
             if let Some(entry) = self.entries.get_mut(hid) {
@@ -118,9 +124,12 @@ impl RustVoiceVault {
                         .map(|(c, x)| self.ema_momentum * c + (1.0 - self.ema_momentum) * x)
                         .collect();
                     entry.centroid = l2_normalize(&blended);
+                    if let Some(f0) = detected_f0_hz.filter(|&f| f > 45.0) {
+                        entry.meta.base_f0_hz = 0.85 * entry.meta.base_f0_hz + 0.15 * f0;
+                    }
                 }
                 entry.meta.utterance_count += 1;
-                return (hid.to_string(), entry.centroid.clone(), sim);
+                return (hid.to_string(), entry.centroid.clone(), sim, entry.meta.base_f0_hz);
             }
         }
 
@@ -146,9 +155,12 @@ impl RustVoiceVault {
                             .map(|(c, x)| self.ema_momentum * c + (1.0 - self.ema_momentum) * x)
                             .collect();
                         entry.centroid = l2_normalize(&blended);
+                        if let Some(f0) = detected_f0_hz.filter(|&f| f > 45.0) {
+                            entry.meta.base_f0_hz = 0.85 * entry.meta.base_f0_hz + 0.15 * f0;
+                        }
                     }
                     entry.meta.utterance_count += 1;
-                    return (cid, entry.centroid.clone(), best_sim);
+                    return (cid, entry.centroid.clone(), best_sim, entry.meta.base_f0_hz);
                 }
             }
         }
@@ -162,12 +174,12 @@ impl RustVoiceVault {
                 display_name: new_id.clone(),
                 utterance_count: 1,
                 locked: false,
-                base_f0_hz: 185.0,
+                base_f0_hz: init_f0,
                 emotions: Vec::new(),
             },
             centroid: q.clone(),
         };
         self.entries.insert(new_id.clone(), entry);
-        (new_id, q, 1.0)
+        (new_id, q, 1.0, init_f0)
     }
 }

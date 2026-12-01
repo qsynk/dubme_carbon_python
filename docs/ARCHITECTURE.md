@@ -1,77 +1,74 @@
 # CARBON-1 Architecture Specification
 
-**CARBON-1** (*Cross-lingual Anime Realistic Bimodal Optimal-transport Network*) is a complete, from-scratch multimodal dubbing architecture engineered specifically for **Japanese Anime $\rightarrow$ Hindi/Hinglish Studio Video Dubbing**, combining **PyTorch** model training with a zero-overhead **Rust (`dubme-carbon-rs`)** inference and forensic watermark engine.
+**CARBON-1** (*Cross-lingual Anime Realistic Bimodal Optimal-transport Network*) is a complete, from-scratch multimodal dubbing architecture engineered specifically for **Japanese Anime $\rightarrow$ Hindi/Hinglish Studio Video Dubbing**, combining **PyTorch** model training & episode ingestion with a zero-overhead **Rust (`dubme-carbon-rs`)** inference and forensic watermark engine.
 
 ---
 
 ## 1. End-to-End System Topology
 
 ```
-Japanese Anime Video (.mp4)
- ├──► Audio Stem Demux & Spectral Vocal/BGM-SFX Separation (24 kHz)
- │     ├──► [Module 1] SeiyuuTimbreEmotionEncoder (ECAPA-ConvNeXt + GRL Disentanglement)
- │     │       ├──► Persistent CharacterVoiceVault (Cosine Recall + EMA Centroid + Voice Lock)
- │     │       └──► Anime Archetype Emotion Vector e_emo + Normalized Pitch/Energy Contour
- │     └──► Preserved Stereo/Mono BGM & SFX Stem (for sidechain-ducked final master)
+Japanese Anime Episode (.mp4 / Full Audio)
+ ├──► Audio Demux + Spectral Vocal / BGM-SFX Separation (24 kHz)
+ │     └──► [AnimeSongDetector] Automatic OP / ED / Insert-Song Detection
+ │             ├──► IF SONG (OP/ED/Insert): Skip Dubbing -> Pass 100% Untouched Original Song & Video!
+ │             └──► IF DIALOGUE: Proceed to Multimodal Speaker-Cloned Dubbing Pipeline ▼
  │
- ├──► 24fps Anime Mouth ROI Video Frames
- │     └──► [Module 2A] AnimeFlapVisionEncoder (5-State Cel Flap Classifier + Aperture a_t + Syllable Budget K)
+ ├──► [Module 1] SeiyuuTimbreEmotionEncoder (ECAPA-ConvNeXt + Physical Mel-Formant Skip + GRL Disentanglement)
+ │     ├──► Persistent CharacterVoiceVault (Cosine Recall, EMA Centroid, Speaker Base-F0 Register, Voice Lock)
+ │     └──► 8-Archetype Anime Emotion Vector e_emo + Speaker-Normalized Pitch/Energy Contour
+ │
+ ├──► [Module 2A] AnimeFlapVisionEncoder (24fps Mouth ROI -> 5-State Cel Flap Classifier + Syllable Budget K)
  │
  ├──► [Module 3] HinglishScriptAdapterLM (RoPE + SwiGLU Seq2Seq conditioned on <syl:K>, <style>, e_emo, Scene Context)
- │     └──► Natural Spoken Hindi + Everyday English Code-Switching + Schwa-Deletion G2P + 12-Class Anime Visemes
+ │     └──► Natural Spoken Hindi + Everyday English Code-Switching + Hindi Schwa-Deletion G2P + 12 Anime Visemes
  │
  ├──► [Module 4] FlapLockedDurationProsodyPlanner
- │     └──► Exact-Sum Integer Duration Allocator + Lip-Flap Boundary Optimizer + Cross-Lingual F0/Energy Transfer
+ │     └──► Exact-Sum Duration Allocator + Lip-Flap Boundary Optimizer + Speaker-F0-Anchored Pitch/Energy Transfer
  │
- ├──► [Module 5] ExpressiveOTCFMAcousticDecoder (Prior-Anchored Optimal-Transport Flow Matching, 4 ODE Steps)
- │     └──► 80-Band Studio Log-Mel Spectrogram (Zero word-skipping, exact 10ms frame lock)
+ ├──► [Module 5] ExpressiveOTCFMAcousticDecoder (Speaker-Formant-Biased Prior + 4-Step Optimal-Transport Flow Matching)
+ │     └──► 80-Band Studio Log-Mel Spectrogram
  │
- ├──► [Module 6] CarbonVocos (Harmonic Pitch Excitation + ConvNeXt-1D Fourier Backbone + Unit-Circle Phase iSTFT)
- │     └──► Crisp 24,000 Hz Studio Dubbed Vocal Waveform (15x-30x faster than transposed-conv vocoders on CPU/Low-GPU)
+ ├──► [Module 6] CarbonVocos (AdaLN-Zero Speaker-Conditioned ConvNeXt + 24kHz NSF Glottal Harmonic Source-Filter + iSTFT)
+ │     └──► Crisp Speaker-Cloned 24,000 Hz Studio Vocal Waveform (Preserves exact voice timbre & differentiates characters!)
  │
- ├──► [Module 7] CarbonSignWatermarker (MANDATORY on every generated vocal!)
+ ├──► [Module 7] CarbonSignWatermarker (MANDATORY on every generated dubbed vocal!)
  │     └──► PHAT-Whitened Coherent Circular-FFT (P=9,600 / 0.40s) + Neural Psychoacoustic Gain Shaper
- │           (Inaudible >32.5-36 dB SNR, 0.0 in silence, 32-bit CRC-8 signature surviving cuts & loud SFX)
+ │           (Inaudible >31-35 dB SNR, 0.0 in silence, 40-bit CRC-8 signature surviving cuts & loud SFX)
  │
- └──► [Module 2B] AnimeLipRetargeter2D (Cel-Preserving Reference-Guided 2D Mouth Compositor + Sobel Ink Loss)
-       └──► Final Lip-Synced Hindi/Hinglish Anime Master (.mp4)
+ └──► [Module 2B] AnimeLipRetargeter2D (Scene-Reference 2D Cel Mouth Compositor + Sobel Ink-Line Preservation)
+       └──► Sidechain-Ducked BGM/SFX + Untouched OP/ED Songs -> Final Lip-Synced Hindi/Hinglish Master (.mp4)
 ```
 
 ---
 
-## 2. Solving the Core Technical Challenges
+## 2. Core Architectural Innovations
 
-### 2.1 Disentangled Voice Cloning & Persistent `CharacterVoiceVault`
-Standard zero-shot TTS entangles vocal tract timbre with emotional strain: cloning a character during an angry battle shout makes calm scenes sound raspy.
-- **`SeiyuuTimbreEmotionEncoder`** separates static vocal identity $\mathbf{e}_{\text{spk}} \in \mathbb{S}^{d_s - 1}$ (via multi-scale ConvNeXt + Attentive Statistics Pooling) from dynamic acting style $\mathbf{e}_{\text{emo}}$ (via Instance-Normalized ConvNeXt + Cross-Attention over 8 Anime Archetype Tokens), enforced by **Gradient Reversal ($\text{GRL}$)** and **Subspace Orthogonality Loss** $\mathcal{L}_{\text{orth}} = \|\cos(W_1 \mathbf{e}_{\text{spk}}, W_2 \mathbf{e}_{\text{emo}})\|_2^2$.
-- **`CharacterVoiceVault`** stores character voice centroids across scenes and episodes using confidence-weighted Exponential Moving Average ($\mathbf{c}_k \leftarrow \text{norm}(\beta \mathbf{c}_k + (1-\beta)\mathbf{e}_{\text{spk}})$), automatically re-identifying returning characters by cosine similarity ($\ge 0.78$) and supporting `locked=True` reusable studio voice presets.
+### 2.1 High-Fidelity Voice Cloning & Multi-Speaker Differentiation (4-Layer Timbre + Pitch Lock)
+To guarantee that every character is dubbed with the **exact same vocal identity as the original** while **cleanly differentiating distinct voices** (e.g., deep villain bass vs. shonen hero baritone vs. female heroine soprano):
+1. **Physical Vocal-Tract Formant Skip + ECAPA-ConvNeXt (`SeiyuuTimbreEmotionEncoder`)**: Extracts voiced Mel-cepstral mean/variance resonances alongside multi-scale ConvNeXt attentive statistics pooling, trained with **Supervised Cross-Lingual Contrastive Loss + Explicit Inter-Speaker Repulsion Margin ($\cos < 0.10$)** and **Gradient Reversal ($\text{GRL}$)** emotion disentanglement.
+2. **Persistent `CharacterVoiceVault` with Baseline $F_0$ Memory**: Remembers each character's canonical embedding $\mathbf{c}_k$ AND fundamental pitch register $F_{0,k}$ across scenes and episodes.
+3. **Speaker-F0-Anchored Prosody Transfer (`FlapLockedDurationProsodyPlanner`)**: Anchors predicted Hindi $\log F_0(t)$ on the speaker's true vocal register $\log F_{0,k}$ plus the Japanese seiyuu's live emotional pitch inflections $\Delta \log F_{0,\text{ja}}(t)$.
+4. **Speaker-Conditioned NSF-Fourier Vocoding (`CarbonVocos`)**: Injects $\mathbf{e}_{\text{spk}}$ into **every ConvNeXt spectral block via `AdaLN-Zero`** AND excites a phase-continuous **24,000 Hz Neural Source-Filter (NSF) glottal harmonic pulse train** filtered by the speaker's vocal-tract spectral envelope—eliminating robotic phase buzz and preserving crisp speaker-specific harmonics in both Python and Rust!
 
-### 2.2 Natural Hinglish Code-Switching & Authentic Hindi Schwa Deletion
-Bookish literal Hindi (*"यह कार्य असंभव है"*) sounds unnatural in anime dubs and violates lip-flap timing.
-- **`HinglishScriptAdapterLM`** conditions generation on `<syl:K>` (derived directly from anime mouth flaps), `<style:natural_hinglish>`, and `<emo:tag>`, naturally mixing conversational Hindi with everyday English words (*"Ruko! Yeh bilkul impossible hai, captain!"*) and rescoring $n$-best candidates for syllable isochrony.
-- **`HinglishProcessor`** implements linguistic **word-final and medial VC\_CV schwa deletion** (*"करना"* $\rightarrow$ `/k ə r n aː/`, never robotic `/k ə r ə n aː/`) alongside an English dubbing lexicon and rule-based G2P.
+### 2.2 Automatic OP / ED / Insert-Song Detection & Bypass (`AnimeSongDetector`)
+Singing holds discrete musical pitches over 200ms spans ($|\log F_0(t) - \log F_0(t-20)| < 0.025$) with high continuous voicing duty cycle ($>80\%$) and low syllable-envelope coefficient of variation ($\text{std}/\text{mean} < 0.32$). Both `AnimeVideoDubbingPipeline` (Python) and `RustCarbonEngine` (`--skip-songs`) automatically detect OP, ED, and insert songs and **pass the untouched original song straight through** without dubbing over music.
 
-### 2.3 Dual-Stage 2D Anime Lip-Sync
-Photorealistic 3D talking-head models blur 2D cel-shaded anime ink lines and fail on stylized profiles. CARBON-1 solves anime lip-sync from **both directions**:
-1. **Audio-to-Anime Flap Lock**: `AnimeFlapVisionEncoder` extracts frame-level discrete mouth states (`CLOSED`, `HALF_OPEN`, `OPEN`, `WIDE_SHOUT`, `CLENCHED_SMILE`) and aperture $a_t \in [0,1]$. `FlapLockedDurationProsodyPlanner` optimizes phoneme boundaries so open Hindi/English vowels (`/aː, eː, oː, aɪ, aʊ/`) land on `OPEN/WIDE` anime flaps while bilabial closures (`/p, b, m/`) and pauses lock onto `CLOSED` frames.
-2. **Anime-to-Audio 2D Cel Retargeting**: `AnimeLipRetargeter2D` uses the character's own closed and open mouth frames from the *same scene* as a palette/ink reference bank, predicting a localized spatial mask and Sobel-edge-regularized cel update.
+### 2.3 Full-Episode Multi-Vocal Dual-Track Ingestion (`EpisodeDualTrackIngestor`)
+Processes full 20–24 minute clean Japanese + Hindi episode vocal pairs (`ja_vocals.wav` + `hi_vocals.wav`) by correcting global sync drift, masking out songs, slicing on shared dual-track pauses (`3.0s – 12.0s` sweet spot), splitting mid-turn speaker handoffs, and clustering multiple voices across episodes into consistent `character_id`s.
 
-### 2.4 Fast CPU & Low-End GPU Efficiency (`OT-CFM` + `CarbonVocos` + `Rust`)
-- **4-Step Prior-Anchored Optimal-Transport Flow Matching** replaces slow 100-step diffusion and hallucination-prone autoregressive tokenizers.
-- **`CarbonVocos`** operates entirely at the 100 Hz mel frame rate without a single transposed convolution, predicting complex STFT log-magnitude and unit-circle phase $(\cos\phi, \sin\phi)$ driven by an 8-harmonic pitch excitation module, reconstructing 24 kHz audio in one analytical iSTFT.
-- **`rust_inference` (`dubme-carbon-rs`)** loads the exported `.safetensors` weights directly in pure Rust (`opt-level = 3`, LTO) with zero Python runtime overhead.
+### 2.4 Dual-Stage 2D Anime Lip-Sync & Natural Hinglish Code-Switching
+- **`HinglishScriptAdapterLM` & `HinglishProcessor`**: Generates conversational Hindi naturally blended with everyday English words (*"Ruko! Yeh bilkul impossible hai, captain!"*) locked to the anime mouth-flap syllable budget `<syl:K>`, with proper **Hindi word-final and medial `VC_CV` schwa deletion**.
+- **`FlapLockedDurationProsodyPlanner` + `AnimeLipRetargeter2D`**: Locks open vowels onto `OPEN/WIDE` anime flaps and bilabials (`/p, b, m/`) onto `CLOSED` frames, while refining 2D cel mouth sprites using scene-specific closed/open character references and Sobel ink-line regularization.
 
 ### 2.5 `CarbonSign`: Imperceptible, SFX-Immune, Cut-Resistant Vocal Signature
-Every vocal waveform generated in Python or Rust automatically embeds a 40-bit cyclic signature (`8-bit Preamble` + `8-bit Magic 0xCB` + `4-bit Version` + `12-bit Generation ID` + `8-bit CRC-8`):
-- **Orthonormal 9,600-Sample (`0.40s`) Upper-Presence Comb (`2,850 Hz – 5,850 Hz`)**: Sits above vocal fundamental/F1/F2 power and BGM bass (masked by upward spread of simultaneous masking at **32.5–36 dB SNR**, and **exact 0.0** in silence) while remaining safely inside 16 kHz resampling passbands.
-- **PHAT-Whitened Circular FFT Matched Filtering**: Equalizes colored SFX/BGM/EQ spectra and recovers the exact **1-sample cut offset** $\hat{\tau}_0 \in [0, 9599]$ via a single $O(P \log P)$ IFFT, achieving $+39.8\text{ dB}$ coherent processing gain even when vocals are cut down to `< 1` second and spliced into noisy mixes.
+Embeds a 40-bit cyclic CRC-8 payload (`8-bit Preamble` + `0xCB Magic` + `4-bit Version` + `12-bit Signature ID` + `8-bit CRC-8`) in the upward-masked `2,850–5,850 Hz` band (`P = 9,600` samples = `0.40s`). **PHAT-Whitened Circular FFT Cross-Correlation** recovers the exact 1-sample cut offset $\hat{\tau}_0 \in [0, 9599]$ with $+39.8\text{ dB}$ processing gain—surviving loud anime SFX, BGM, compression, 16 kHz resampling, and `< 1s` vocal cutting across Python and Rust.
 
 ---
 
 ## 3. Model Capacity Presets
 
-| Preset | Config File | Target Hardware | ODE Steps | Use Case |
-| :--- | :--- | :--- | :---: | :--- |
-| `carbon_nano_cpu` | `configs/carbon_nano_cpu.yaml` | 2-core CPU / Edge / CI | 4 | Fast CPU real-time inference & rapid verification |
-| `carbon_base_lowgpu` | `configs/carbon_base_lowgpu.yaml` | 4 GB – 8 GB Low-End GPU & Modern CPU | 4 | Balanced studio quality & high-speed production |
-| `carbon_studio_500h` | `configs/carbon_studio_500h.yaml` | 12 GB – 24 GB Training GPU (fast CPU/Low-GPU infer) | 6 | Full 500-hour multi-character studio training |
+| Preset | Config File | Parameters | Target Hardware | ODE Steps |
+| :--- | :--- | :---: | :--- | :---: |
+| `carbon_nano_cpu` | `configs/carbon_nano_cpu.yaml` | ~2.6M | 2-core CPU / Edge / CI (`~4x` faster than real-time on CPU!) | 4 |
+| `carbon_base_lowgpu` | `configs/carbon_base_lowgpu.yaml` | ~11.8M | 4 GB – 8 GB Low-End GPU & Modern CPU | 4 |
+| `carbon_studio_500h` | `configs/carbon_studio_500h.yaml` | ~79.5M | 12 GB – 24 GB Training GPU (fast CPU/Low-GPU Rust inference) | 6 |

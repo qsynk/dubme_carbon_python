@@ -79,17 +79,25 @@ class SupervisedSpeakerContrastiveLoss(nn.Module):
         sim_mat = torch.matmul(all_emb, all_emb.t()) / self.temperature
 
         same_mask = all_lbl.unsqueeze(0).eq(all_lbl.unsqueeze(1)).float()
+        diff_mask = 1.0 - same_mask
         eye = torch.eye(2 * B, device=all_emb.device)
         pos_mask = same_mask * (1.0 - eye)
 
+        # Explicit inter-speaker repulsion margin: force distinct characters to have cos_sim < 0.10!
+        raw_cos = torch.matmul(all_emb, all_emb.t())
+        if diff_mask.sum() > 0.0:
+            neg_repel = (F.relu(raw_cos - 0.10).pow(2) * diff_mask).sum() / diff_mask.sum().clamp(min=1.0)
+        else:
+            neg_repel = pos_align.new_tensor(0.0)
+
         if pos_mask.sum() < 1.0:
-            return pos_align
+            return pos_align + 1.5 * neg_repel
 
         # Mask self-similarity on diagonal
         logits = sim_mat - 1e4 * eye
         log_prob = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
         sup_con = -(pos_mask * log_prob).sum(dim=-1) / pos_mask.sum(dim=-1).clamp(min=1.0)
-        return pos_align + 0.35 * sup_con.mean()
+        return pos_align + 1.5 * neg_repel + 0.35 * sup_con.mean()
 
 
 class BarkPsychoacousticWatermarkLoss(nn.Module):

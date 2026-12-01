@@ -81,8 +81,11 @@ struct CarbonBundleConfig {
 #[derive(Serialize, Clone, Debug)]
 pub struct RustDubbingResult {
     pub preset_name: String,
+    pub skipped_as_song: bool,
+    pub song_probability: f32,
     pub character_id: String,
     pub voice_similarity: f32,
+    pub speaker_f0_hz: f32,
     pub hinglish_script: String,
     pub syllable_count: usize,
     pub sample_rate: usize,
@@ -191,19 +194,72 @@ impl RustCarbonEngine {
         signature_id: Option<u16>,
         ode_steps: Option<usize>,
     ) -> RustDubbingResult {
+        self.dub_utterance_ext(
+            ja_ref_wav,
+            hinglish_script,
+            character_id_hint,
+            video_aperture_mel,
+            signature_id,
+            ode_steps,
+            false,
+        )
+    }
+
+    pub fn dub_utterance_ext(
+        &mut self,
+        ja_ref_wav: &[f32],
+        hinglish_script: &str,
+        character_id_hint: Option<&str>,
+        video_aperture_mel: Option<&[f32]>,
+        signature_id: Option<u16>,
+        ode_steps: Option<usize>,
+        skip_if_song: bool,
+    ) -> RustDubbingResult {
         let t0 = Instant::now();
         let target_samples = ja_ref_wav.len();
+        let (is_song, song_prob) = self.dsp.detect_song_prob(ja_ref_wav);
+        if skip_if_song && is_song {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let dur_sec = (target_samples as f32) / (self.dsp.sample_rate as f32);
+            return RustDubbingResult {
+                preset_name: self.preset_name.clone(),
+                skipped_as_song: true,
+                song_probability: song_prob,
+                character_id: "SONG_PASSTHROUGH".to_string(),
+                voice_similarity: 1.0,
+                speaker_f0_hz: 0.0,
+                hinglish_script: "[SKIPPED_ANIME_SONG_OP_ED]".to_string(),
+                syllable_count: 0,
+                sample_rate: self.dsp.sample_rate,
+                num_samples: target_samples,
+                audio_duration_sec: (dur_sec * 1000.0).round() / 1000.0,
+                elapsed_ms: (elapsed_ms * 100.0).round() / 100.0,
+                real_time_factor: ((elapsed_ms / 1000.0) / (dur_sec.max(1e-4) as f64) * 10000.0).round() / 10000.0,
+                watermark_snr_db: 0.0,
+                signature_id: 0,
+                dubbed_wav: ja_ref_wav.to_vec(),
+            };
+        }
+
         let (ja_mel, t_mel) = self.dsp.wav_to_mel(ja_ref_wav);
 
-        // 1. Disentangled Speaker + Emotion Extraction & Persistent Voice Vault Recall
-        let (raw_spk, e_emo) = self.speaker_encoder.forward(&ja_mel, t_mel);
-        let (matched_char_id, canonical_spk, voice_sim) =
-            self.voice_vault.match_or_remember(&raw_spk, character_id_hint);
-
-        // 2. Extract speaker-normalized Japanese prosody contour [3, T_mel]
+        // 1. Extract Japanese prosody & speaker baseline F0 first
         let (log_f0, voiced, log_energy, _) = self.dsp.extract_f0_and_energy(ja_ref_wav);
-        let v_cnt: f32 = voiced.iter().sum::<f32>().max(1.0);
-        let mean_f0: f32 = log_f0.iter().zip(voiced.iter()).map(|(f, v)| f * v).sum::<f32>() / v_cnt;
+        let v_cnt: f32 = voiced.iter().sum::<f32>();
+        let mean_log_f0: f32 = if v_cnt > 0.5 {
+            log_f0.iter().zip(voiced.iter()).map(|(f, v)| f * v).sum::<f32>() / v_cnt
+        } else {
+            5.22
+        };
+        let detected_f0_hz = mean_log_f0.exp();
+
+        // 2. Disentangled Speaker + Emotion Extraction & Persistent Voice Vault Recall
+        let (raw_spk, e_emo) = self.speaker_encoder.forward(&ja_mel, t_mel);
+        let (matched_char_id, canonical_spk, voice_sim, char_f0_hz) =
+            self.voice_vault
+                .match_or_remember(&raw_spk, character_id_hint, Some(detected_f0_hz));
+        let spk_base_log_f0 = char_f0_hz.max(65.0).ln();
+
         let mean_en: f32 = log_energy.iter().sum::<f32>() / (t_mel.max(1) as f32);
         let std_en: f32 = (log_energy
             .iter()
@@ -215,7 +271,7 @@ impl RustCarbonEngine {
 
         let mut ja_prosody_3ch = vec![0.0f32; 3 * t_mel];
         for t in 0..t_mel {
-            ja_prosody_3ch[t] = (log_f0[t] - mean_f0) * voiced[t];
+            ja_prosody_3ch[t] = (log_f0[t] - mean_log_f0) * voiced[t];
             ja_prosody_3ch[t_mel + t] = voiced[t];
             ja_prosody_3ch[2 * t_mel + t] = (log_energy[t] - mean_en) / std_en;
         }
@@ -223,7 +279,7 @@ impl RustCarbonEngine {
         // 3. Hinglish G2P + Schwa Deletion + Viseme Mapping
         let pv = self.tokenizer.text_to_phonemes(hinglish_script);
 
-        // 4. Flap-Locked Duration & Prosody Planner
+        // 4. Flap-Locked Duration & Speaker-F0-Anchored Prosody Planner
         let (acoustic_cond, pred_log_f0, _durations) = self.prosody_planner.forward(
             &pv.phoneme_ids,
             &pv.viseme_ids,
@@ -232,6 +288,7 @@ impl RustCarbonEngine {
             &e_emo,
             t_mel,
             &ja_prosody_3ch,
+            spk_base_log_f0,
             video_aperture_mel,
         );
 
@@ -246,10 +303,15 @@ impl RustCarbonEngine {
             0.667,
         );
 
-        // 6. CarbonVocos Fourier Neural Vocoder -> 24kHz Waveform
-        let mut clean_wav = self
-            .vocoder
-            .synthesize(&synth_mel, &pred_log_f0, t_mel, target_samples, &self.dsp);
+        // 6. Speaker-Conditioned CarbonVocos NSF-Fourier Vocoder -> 24kHz Waveform
+        let mut clean_wav = self.vocoder.synthesize(
+            &synth_mel,
+            &pred_log_f0,
+            &canonical_spk,
+            t_mel,
+            target_samples,
+            &self.dsp,
+        );
 
         let rms = (clean_wav.iter().map(|v| v * v).sum::<f32>() / (target_samples.max(1) as f32) + 1e-8).sqrt();
         if rms > 1e-5 {
@@ -269,14 +331,17 @@ impl RustCarbonEngine {
 
         RustDubbingResult {
             preset_name: self.preset_name.clone(),
+            skipped_as_song: false,
+            song_probability: song_prob,
             character_id: matched_char_id,
             voice_similarity: (voice_sim * 10000.0).round() / 10000.0,
+            speaker_f0_hz: (char_f0_hz * 100.0).round() / 100.0,
             hinglish_script: hinglish_script.to_string(),
             syllable_count: pv.syllable_count,
             sample_rate: self.dsp.sample_rate,
             num_samples: watermarked_wav.len(),
             audio_duration_sec: (dur_sec * 1000.0).round() / 1000.0,
-            elapsed_ms: (elapsed_ms * 100.0).round() / 100.0,
+            elapsed_ms: (elapsed_ms * 100.0).round() / 1000.0,
             real_time_factor: (rtf * 10000.0).round() / 10000.0,
             watermark_snr_db: (snr_db * 100.0).round() / 100.0,
             signature_id: sig_id,

@@ -196,6 +196,72 @@ impl AudioDsp {
         }
         (log_f0, voiced, log_energy, t_frames)
     }
+
+    /// Detect whether an audio clip is predominantly an anime song (OP/ED/insert singing) vs spoken dialogue.
+    pub fn detect_song_prob(&self, wav: &[f32]) -> (bool, f32) {
+        if wav.len() < self.n_fft * 4 {
+            return (false, 0.0);
+        }
+        let (lf0, voiced, log_energy, t_frames) = self.extract_f0_and_energy(wav);
+        if t_frames < 25 {
+            return (false, 0.0);
+        }
+        let lin_env: Vec<f32> = log_energy.iter().map(|&e| e.exp()).collect();
+
+        let lag = 20usize;
+        let mut steady = vec![0.0f32; t_frames];
+        for t in lag..t_frames {
+            let v_avg = voiced[t - lag..=t].iter().sum::<f32>() / ((lag + 1) as f32);
+            if v_avg > 0.90 && (lf0[t] - lf0[t - lag]).abs() < 0.025 {
+                steady[t] = 1.0;
+            }
+        }
+        let early_mean = steady[lag..(2 * lag).min(t_frames)].iter().sum::<f32>()
+            / (((2 * lag).min(t_frames) - lag).max(1) as f32);
+        for t in 0..lag {
+            steady[t] = early_mean;
+        }
+
+        let win = 161usize.min(t_frames);
+        let half = win / 2;
+        let mut sum_p = 0.0f32;
+        let mut cnt_v = 0usize;
+        let mut song_frames = 0usize;
+
+        for t in 0..t_frames {
+            let lo = t.saturating_sub(half);
+            let hi = (t + half).min(t_frames - 1);
+            let span = (hi - lo + 1) as f32;
+            let vd = voiced[lo..=hi].iter().sum::<f32>() / span;
+            let nh = ((steady[lo..=hi].iter().sum::<f32>() / span) / vd.max(0.20)).clamp(0.0, 1.0);
+
+            let e_mean = lin_env[lo..=hi].iter().sum::<f32>() / span;
+            let e_var = lin_env[lo..=hi]
+                .iter()
+                .map(|&v| (v - e_mean) * (v - e_mean))
+                .sum::<f32>()
+                / span;
+            let env_cv = e_var.max(1e-8).sqrt() / (e_mean + 1e-5);
+
+            let raw = 3.5 * (vd - 0.80) + 4.5 * (nh - 0.55) + 2.8 * (0.32 - env_cv);
+            let p = if vd > 0.50 {
+                1.0 / (1.0 + (-raw).exp())
+            } else {
+                0.0
+            };
+            if p >= 0.56 {
+                song_frames += 1;
+            }
+            if voiced[t] > 0.5 {
+                sum_p += p;
+                cnt_v += 1;
+            }
+        }
+
+        let mean_p = if cnt_v > 0 { sum_p / (cnt_v as f32) } else { 0.0 };
+        let is_song = (song_frames * 2 >= t_frames && t_frames >= 180) || (mean_p >= 0.56 && t_frames >= 180);
+        (is_song, (mean_p * 10000.0).round() / 10000.0)
+    }
 }
 
 /// Psychoacoustic simultaneous masking threshold M[f, t] matching Python `compute_bark_masking_threshold`!

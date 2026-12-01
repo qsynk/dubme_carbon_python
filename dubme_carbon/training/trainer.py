@@ -151,6 +151,14 @@ class CarbonTrainer:
         ph_weights = (0.6 + aperture_targets) * valid_ph.float()
         target_durs = allocate_integer_durations(ph_weights, valid_ph, mel_lengths)
 
+        # Compute per-utterance speaker baseline log(F0) from voiced Hindi frames (fallback 5.22)
+        hi_v_cnt = hi_voiced.sum(dim=-1)
+        spk_base_log_f0 = torch.where(
+            hi_v_cnt > 1.0,
+            (hi_log_f0 * hi_voiced).sum(dim=-1) / hi_v_cnt.clamp(min=1.0),
+            torch.full_like(hi_v_cnt, 5.22),
+        )
+
         plan_out = self.system.prosody_planner(
             phoneme_ids=phoneme_ids,
             viseme_ids=viseme_ids,
@@ -159,6 +167,7 @@ class CarbonTrainer:
             e_emo=spk_ja["e_emo"],
             target_mel_lengths=mel_lengths,
             ja_prosody_3ch=ja_prosody_3ch,
+            spk_base_log_f0=spk_base_log_f0,
             video_aperture_frames=vis_out["aperture"].detach(),
             gt_durations=target_durs,
         )
@@ -188,7 +197,7 @@ class CarbonTrainer:
         )
         loss_cfm = cfm_out["cfm_loss"] + 0.75 * cfm_out["prior_mel_loss"]
 
-        # --- 6. CarbonVocos Fourier Neural Vocoder Loss ---
+        # --- 6. CarbonVocos Speaker-Conditioned NSF-Fourier Vocoder Loss ---
         # Train vocoder & watermarker on 1.0s crops (101 mel frames = 24,000 samples >= 2.5x watermark period!)
         crop_mel_frames = min(101, T_mel)
         hop = self.system.cfg.dsp.hop_length
@@ -196,6 +205,7 @@ class CarbonTrainer:
         voc_wav = self.system.vocoder(
             mel=hi_mel[:, :, :crop_mel_frames],
             log_f0=hi_log_f0[:, :crop_mel_frames],
+            e_spk=spk_hi["e_spk"],
             target_samples=crop_samples,
         )
         gt_crop_wav = hi_wav[:, :crop_samples]

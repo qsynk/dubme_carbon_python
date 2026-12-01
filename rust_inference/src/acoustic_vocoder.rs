@@ -1,8 +1,8 @@
-//! Native Rust Execution of CARBON-1 Acoustic Pipeline:
-//!   1. `RustSpeakerEmotionEncoder`: Extracts disentangled `e_spk` & `e_emo` from Japanese mel
-//!   2. `RustProsodyPlanner`: Flap-locked monotonic duration alignment + F0/Energy prosody transfer
-//!   3. `RustOTCFMDecoder`: 4-step Optimal-Transport Conditional Flow Matching ODE solver
-//!   4. `RustCarbonVocos`: Harmonic-Excited ConvNeXt Fourier Vocoder -> 24kHz studio waveform via iSTFT!
+//! Native Rust Execution of CARBON-1 Speaker-Cloned Acoustic & NSF-Fourier Vocoder Pipeline:
+//!   1. `RustSpeakerEmotionEncoder`: Extracts disentangled `e_spk` (with physical formant descriptor) & `e_emo`
+//!   2. `RustProsodyPlanner`: Flap-locked duration alignment + Speaker-F0-Anchored pitch/energy transfer
+//!   3. `RustOTCFMDecoder`: 4-step Optimal-Transport Flow Matching with Speaker Formant Prior Bias
+//!   4. `RustCarbonVocos`: AdaLN-Zero Speaker-Conditioned NSF-Fourier Vocoder -> 24kHz studio audio!
 
 use crate::dsp::AudioDsp;
 use crate::nn::{
@@ -33,7 +33,7 @@ impl AttentiveStatsPool {
         for v in &mut h {
             *v = v.tanh();
         }
-        let scores = self.conv2.forward(&h, t_len); // [dim, T]
+        let scores = self.conv2.forward(&h, t_len);
         let mut out = vec![0.0f32; self.dim * 2];
 
         for c in 0..self.dim {
@@ -70,6 +70,7 @@ pub struct RustSpeakerEmotionEncoder {
     spk_pool: AttentiveStatsPool,
     spk_proj0: Linear,
     spk_proj2: Linear,
+    spk_formant_skip: Linear,
     emo_in: Conv1d,
     emo_in_weight: Vec<f32>,
     emo_in_bias: Vec<f32>,
@@ -77,7 +78,7 @@ pub struct RustSpeakerEmotionEncoder {
     emo_frame_proj: Conv1d,
     emo_pool: AttentiveStatsPool,
     emo_query_proj: Linear,
-    archetype_bank: Vec<f32>, // [num_arch, emo_dim]
+    archetype_bank: Vec<f32>,
     num_arch: usize,
     emo_dim: usize,
 }
@@ -113,6 +114,7 @@ impl RustSpeakerEmotionEncoder {
             spk_pool: AttentiveStatsPool::from_store(ws, "speaker_encoder.spk_pool", hidden_dim)?,
             spk_proj0: Linear::from_store(ws, "speaker_encoder.spk_proj.0")?,
             spk_proj2: Linear::from_store(ws, "speaker_encoder.spk_proj.2")?,
+            spk_formant_skip: Linear::from_store(ws, "speaker_encoder.spk_formant_skip")?,
             emo_in: Conv1d::from_store(ws, "speaker_encoder.emo_in", 1, 1, 1)?,
             emo_in_weight: ws.get("speaker_encoder.emo_in_norm.weight")?.data.clone(),
             emo_in_bias: ws.get("speaker_encoder.emo_in_norm.bias")?.data.clone(),
@@ -127,7 +129,37 @@ impl RustSpeakerEmotionEncoder {
     }
 
     pub fn forward(&self, mel: &[f32], t_len: usize) -> (Vec<f32>, Vec<f32>) {
-        // 1. Speaker Timbre Stream
+        let n_mels = mel.len() / t_len.max(1);
+        let mut frame_en = vec![0.0f32; t_len];
+        for t in 0..t_len {
+            let mut s = 0.0f32;
+            for m in 0..n_mels {
+                s += mel[m * t_len + t];
+            }
+            frame_en[t] = s / (n_mels.max(1) as f32);
+        }
+        let thresh = (frame_en.iter().sum::<f32>() / (t_len.max(1) as f32)) - 0.5;
+        let vw: Vec<f32> = frame_en
+            .iter()
+            .map(|&e| 1.0 / (1.0 + (-(e - thresh) * 2.0).exp()))
+            .collect();
+        let w_sum = vw.iter().sum::<f32>().max(1e-5);
+
+        let mut mel_stats = vec![0.0f32; n_mels * 2];
+        for m in 0..n_mels {
+            let row = &mel[m * t_len..(m + 1) * t_len];
+            let mean = row.iter().zip(vw.iter()).map(|(v, w)| v * w).sum::<f32>() / w_sum;
+            let var = row
+                .iter()
+                .zip(vw.iter())
+                .map(|(v, w)| (v - mean) * (v - mean) * w)
+                .sum::<f32>()
+                / w_sum;
+            mel_stats[m] = mean;
+            mel_stats[n_mels + m] = var.max(1e-5).sqrt();
+        }
+        let formant_vec = self.spk_formant_skip.forward_vec(&mel_stats);
+
         let mut hs = self.spk_in.forward(mel, t_len);
         for v in &mut hs {
             *v = gelu(*v);
@@ -140,7 +172,11 @@ impl RustSpeakerEmotionEncoder {
         for v in &mut s1 {
             *v = silu(*v);
         }
-        let e_spk = l2_normalize(&self.spk_proj2.forward_vec(&s1));
+        let mut s_raw = self.spk_proj2.forward_vec(&s1);
+        for i in 0..s_raw.len() {
+            s_raw[i] += formant_vec[i];
+        }
+        let e_spk = l2_normalize(&s_raw);
 
         // 2. Emotion Stream with InstanceNorm1d
         let mut he = self.emo_in.forward(mel, t_len);
@@ -166,7 +202,6 @@ impl RustSpeakerEmotionEncoder {
         let emo_stats = self.emo_pool.forward(&pf, t_len);
         let emo_raw = self.emo_query_proj.forward_vec(&emo_stats);
 
-        // Archetype cross-attention + layer_norm
         let scale = 1.0 / (self.emo_dim as f32).sqrt();
         let mut scores = vec![0.0f32; self.num_arch];
         let mut max_s = f32::NEG_INFINITY;
@@ -259,7 +294,8 @@ impl RustProsodyPlanner {
         e_spk: &[f32],
         e_emo: &[f32],
         target_mel_len: usize,
-        ja_prosody_3ch: &[f32], // [3, T_mel]
+        ja_prosody_3ch: &[f32],
+        spk_base_log_f0: f32,
         video_aperture_mel: Option<&[f32]>,
     ) -> (Vec<f32>, Vec<f32>, Vec<usize>) {
         let l_len = phoneme_ids.len();
@@ -295,7 +331,6 @@ impl RustProsodyPlanner {
             *v = gelu(*v);
         }
         let log_dur = self.dur_conv2.forward(&d_h, l_len);
-        // Softplus -> largest-remainder exact integer allocator!
         let raw_w: Vec<f32> = log_dur
             .iter()
             .map(|&x| if x > 20.0 { x } else { (1.0 + x.exp()).ln() }.max(1e-4))
@@ -320,7 +355,6 @@ impl RustProsodyPlanner {
             }
         }
 
-        // Flap-guided boundary refinement when anime video mouth-flap curve is supplied
         let default_ap = vec![0.5f32; target_mel_len];
         let vid_ap = video_aperture_mel.unwrap_or(&default_ap);
         if video_aperture_mel.is_some() && l_len >= 2 {
@@ -361,8 +395,8 @@ impl RustProsodyPlanner {
             }
         }
 
-        // Length regulate h_ct [d_model, L] -> [d_model, T_mel]
         let mut frame_feat = vec![0.0f32; self.d_model * target_mel_len];
+        let mut aligned_ap = vec![0.0f32; target_mel_len];
         for c in 0..self.d_model {
             let mut t_cur = 0usize;
             for i in 0..l_len {
@@ -370,6 +404,9 @@ impl RustProsodyPlanner {
                 for _ in 0..durations[i] {
                     if t_cur < target_mel_len {
                         frame_feat[c * target_mel_len + t_cur] = val;
+                        if c == 0 {
+                            aligned_ap[t_cur] = aperture_targets[i];
+                        }
                         t_cur += 1;
                     }
                 }
@@ -390,17 +427,19 @@ impl RustProsodyPlanner {
             ph = blk.forward(&ph, &cond, target_mel_len);
         }
 
-        let p_raw = self.prosody_out.forward(&ph, target_mel_len); // [3, T_mel]
+        let p_raw = self.prosody_out.forward(&ph, target_mel_len);
         let mut pred_log_f0 = vec![0.0f32; target_mel_len];
         let mut pred_voiced_prob = vec![0.0f32; target_mel_len];
         let mut pred_log_energy = vec![0.0f32; target_mel_len];
 
         for t in 0..target_mel_len {
             let v_logit = p_raw[target_mel_len + t];
-            let vp = 1.0 / (1.0 + (-v_logit).exp());
+            let ph_vp = if aligned_ap[t] > 0.25 { 1.0 } else { 0.0 };
+            let vp = 0.65 * (1.0 / (1.0 + (-v_logit).exp())) + 0.35 * ph_vp;
             pred_voiced_prob[t] = vp;
-            pred_log_f0[t] = if vp > 0.4 {
-                5.27 + 0.65 * p_raw[t].tanh()
+            let ja_df0 = ja_prosody_3ch[t].clamp(-0.65, 0.65);
+            pred_log_f0[t] = if vp > 0.38 {
+                spk_base_log_f0 + 0.50 * ja_df0 + 0.45 * p_raw[t].tanh()
             } else {
                 0.0
             };
@@ -422,6 +461,7 @@ impl RustProsodyPlanner {
 
 pub struct RustOTCFMDecoder {
     prior_mel_head: Conv1d,
+    spk_formant_bias: Linear,
     time_mlp0: Linear,
     time_mlp2: Linear,
     g_proj0: Linear,
@@ -468,6 +508,7 @@ impl RustOTCFMDecoder {
 
         Ok(Self {
             prior_mel_head: Conv1d::from_store(ws, "acoustic_cfm.prior_mel_head", 0, 1, 1)?,
+            spk_formant_bias: Linear::from_store(ws, "acoustic_cfm.spk_formant_bias")?,
             time_mlp0: Linear::from_store(ws, "acoustic_cfm.estimator.time_emb.mlp.0")?,
             time_mlp2: Linear::from_store(ws, "acoustic_cfm.estimator.time_emb.mlp.2")?,
             g_proj0: Linear::from_store(ws, "acoustic_cfm.estimator.global_cond_proj.0")?,
@@ -559,7 +600,6 @@ impl RustOTCFMDecoder {
         self.out_proj.forward(&h_ct, t_len)
     }
 
-    /// Fast 4-step Optimal-Transport ODE solver in pure Rust!
     pub fn synthesize(
         &self,
         acoustic_cond: &[f32],
@@ -569,8 +609,15 @@ impl RustOTCFMDecoder {
         ode_steps: usize,
         temperature: f32,
     ) -> Vec<f32> {
-        let mu_mel = self.prior_mel_head.forward(acoustic_cond, t_len);
-        // Deterministic Box-Muller Gaussian prior noise seeded cleanly
+        let mut mu_mel = self.prior_mel_head.forward(acoustic_cond, t_len);
+        let spk_bias = self.spk_formant_bias.forward_vec(e_spk);
+        for m in 0..self.mel_dim {
+            let b_val = spk_bias[m];
+            for t in 0..t_len {
+                mu_mel[m * t_len + t] += b_val;
+            }
+        }
+
         let mut state: u64 = 20261201;
         let mut next_u = || -> f32 {
             state = state.wrapping_add(0x9E3779B97F4A7C15);
@@ -604,13 +651,63 @@ impl RustOTCFMDecoder {
     }
 }
 
+fn synthesize_nsf_glottal_source(log_f0: &[f32], target_samples: usize, sample_rate: usize) -> Vec<f32> {
+    let t_frames = log_f0.len();
+    if t_frames == 0 || target_samples == 0 {
+        return vec![0.0; target_samples];
+    }
+    let voiced_f: Vec<f32> = log_f0.iter().map(|&v| if v > 1.0 { 1.0 } else { 0.0 }).collect();
+    let f0_f: Vec<f32> = log_f0
+        .iter()
+        .zip(voiced_f.iter())
+        .map(|(&lf, &vf)| lf.min(7.0).exp() * vf)
+        .collect();
+
+    let mut source = vec![0.0f32; target_samples];
+    let mut inst_phase = 0.0f32;
+    let sr = sample_rate as f32;
+
+    for i in 0..target_samples {
+        let pos = if target_samples > 1 {
+            (i as f32) * ((t_frames - 1) as f32) / ((target_samples - 1) as f32)
+        } else {
+            0.0
+        };
+        let idx0 = (pos.floor() as usize).min(t_frames - 1);
+        let idx1 = (idx0 + 1).min(t_frames - 1);
+        let frac = pos - (idx0 as f32);
+
+        let f0_i = f0_f[idx0] * (1.0 - frac) + f0_f[idx1] * frac;
+        let v_i = voiced_f[idx0] * (1.0 - frac) + voiced_f[idx1] * frac;
+
+        inst_phase += 2.0 * PI * f0_i / sr;
+        if inst_phase > 2.0 * PI * 1024.0 {
+            inst_phase -= 2.0 * PI * 1024.0;
+        }
+
+        if v_i > 1e-3 && f0_i > 40.0 {
+            let mut s = 0.0f32;
+            for k in 1..=10 {
+                let kf = k as f32;
+                if f0_i * kf < sr * 0.46 {
+                    let amp = if k == 1 { 0.50 } else { 0.26 / kf };
+                    s += amp * (kf * inst_phase).sin();
+                }
+            }
+            source[i] = s * v_i;
+        }
+    }
+    source
+}
+
 pub struct RustCarbonVocos {
     harm_proj: Option<Conv1d>,
     embed: Conv1d,
     norm_in: LayerNorm,
-    backbone: Vec<ConvNeXt1DBlock>,
+    backbone: Vec<AdaLNConvNeXt1DBlock>,
     norm_out: LayerNorm,
     head: Linear,
+    nsf_gate: f32,
     hidden_dim: usize,
     n_freqs: usize,
 }
@@ -625,13 +722,19 @@ impl RustCarbonVocos {
     ) -> Result<Self, String> {
         let mut backbone = Vec::new();
         for i in 0..num_layers {
-            backbone.push(ConvNeXt1DBlock::from_store(ws, &format!("vocoder.backbone.{}", i), 7, 1)?);
+            backbone.push(AdaLNConvNeXt1DBlock::from_store(
+                ws,
+                &format!("vocoder.backbone.{}", i),
+                7,
+                1,
+            )?);
         }
         let harm_proj = if use_harm {
             Some(Conv1d::from_store(ws, "vocoder.harmonic_exc.proj", 1, 1, 1)?)
         } else {
             None
         };
+        let nsf_gate = ws.get("vocoder.nsf_gate")?.data[0];
         Ok(Self {
             harm_proj,
             embed: Conv1d::from_store(ws, "vocoder.embed", 3, 1, 1)?,
@@ -639,12 +742,21 @@ impl RustCarbonVocos {
             backbone,
             norm_out: LayerNorm::from_store(ws, "vocoder.norm_out", 1e-6)?,
             head: Linear::from_store(ws, "vocoder.head")?,
+            nsf_gate,
             hidden_dim,
             n_freqs: n_fft / 2 + 1,
         })
     }
 
-    pub fn synthesize(&self, mel: &[f32], log_f0: &[f32], t_len: usize, target_samples: usize, dsp: &AudioDsp) -> Vec<f32> {
+    pub fn synthesize(
+        &self,
+        mel: &[f32],
+        log_f0: &[f32],
+        e_spk: &[f32],
+        t_len: usize,
+        target_samples: usize,
+        dsp: &AudioDsp,
+    ) -> Vec<f32> {
         let x_in = if let Some(ref hp) = self.harm_proj {
             let num_h = 8usize;
             let mut raw = vec![0.0f32; (num_h * 2 + 1) * t_len];
@@ -680,23 +792,73 @@ impl RustCarbonVocos {
         let x_ni = self.norm_in.forward_seq(&x_tc, t_len);
         let mut h = transpose_tc_to_ct(&x_ni, t_len, self.hidden_dim);
         for blk in &self.backbone {
-            h = blk.forward(&h, t_len);
+            h = blk.forward(&h, e_spk, t_len);
         }
         let h_tc = transpose_ct_to_tc(&h, self.hidden_dim, t_len);
         let h_no = self.norm_out.forward_seq(&h_tc, t_len);
-        let spec_tc = self.head.forward_seq(&h_no, t_len); // [T, 2 * n_freqs]
+        let spec_tc = self.head.forward_seq(&h_no, t_len);
 
-        let mut complex_spec = vec![Complex32::new(0.0, 0.0); self.n_freqs * t_len];
+        let mut mag_env = vec![0.0f32; self.n_freqs * t_len];
+        let mut neural_spec = vec![Complex32::new(0.0, 0.0); self.n_freqs * t_len];
         for t in 0..t_len {
             let row = &spec_tc[t * 2 * self.n_freqs..(t + 1) * 2 * self.n_freqs];
             for f in 0..self.n_freqs {
-                let mag = row[f].clamp(-11.0, 6.5).exp();
+                let mag = row[f].clamp(-11.0, 5.0).exp();
                 let ph = row[self.n_freqs + f];
-                complex_spec[f * t_len + t] = Complex32::new(mag * ph.cos(), mag * ph.sin());
+                mag_env[f * t_len + t] = mag;
+                neural_spec[f * t_len + t] = Complex32::new(mag * ph.cos(), mag * ph.sin());
             }
         }
 
-        let mut wav = dsp.istft(&complex_spec, t_len, Some(target_samples));
+        // Synthesize 24kHz NSF glottal harmonic source & filter by speaker vocal-tract envelope!
+        let glottal_wav = synthesize_nsf_glottal_source(log_f0, target_samples, dsp.sample_rate);
+        let (glottal_spec, tg_len) = dsp.stft(&glottal_wav);
+        let common_t = t_len.min(tg_len);
+
+        // Compute mel_basis^T @ exp(mel) vocal-tract filter [n_freqs, common_t]
+        let mut mel_inv = vec![0.0f32; self.n_freqs * common_t];
+        let mut max_per_t = vec![1e-5f32; common_t];
+        let mut mean_mag_per_t = vec![1e-5f32; common_t];
+        for m in 0..dsp.n_mels {
+            let m_basis = &dsp.mel_basis[m * self.n_freqs..(m + 1) * self.n_freqs];
+            for t in 0..common_t {
+                let em = mel[m * t_len + t].min(9.2).exp();
+                for f in 0..self.n_freqs {
+                    let v = mel_inv[f * common_t + t] + m_basis[f] * em;
+                    mel_inv[f * common_t + t] = v;
+                }
+            }
+        }
+        for t in 0..common_t {
+            let mut sum_m = 0.0f32;
+            for f in 0..self.n_freqs {
+                let v = mel_inv[f * common_t + t];
+                if v > max_per_t[t] {
+                    max_per_t[t] = v;
+                }
+                sum_m += mag_env[f * t_len + t];
+            }
+            mean_mag_per_t[t] = (sum_m / (self.n_freqs as f32)).max(1e-5);
+        }
+
+        let mix_w = 1.0 / (1.0 + (-self.nsf_gate).exp());
+        let mut combined_spec = vec![Complex32::new(0.0, 0.0); self.n_freqs * common_t];
+        for t in 0..common_t {
+            let is_voiced = log_f0[t] > 1.0;
+            for f in 0..self.n_freqs {
+                let mf = (mel_inv[f * common_t + t] / max_per_t[t]).clamp(0.20, 1.44).sqrt();
+                let mn = (mag_env[f * t_len + t] / mean_mag_per_t[t]).clamp(0.35, 2.20);
+                let fg = glottal_spec[f * tg_len + t] * (mf * (0.65 + 0.35 * mn));
+                let ns = neural_spec[f * t_len + t];
+                combined_spec[f * common_t + t] = if is_voiced {
+                    fg * mix_w + ns * ((1.0 - mix_w) * 0.20)
+                } else {
+                    ns
+                };
+            }
+        }
+
+        let mut wav = dsp.istft(&combined_spec, common_t, Some(target_samples));
         for v in &mut wav {
             *v = v.tanh();
         }

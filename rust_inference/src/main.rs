@@ -58,6 +58,7 @@ fn main() {
             let char_id = get_flag("--char-id");
             let sig_id = get_flag("--sig-id").map(|s| parse_u16_any(&s));
             let steps = get_flag("--steps").and_then(|s| s.parse::<usize>().ok());
+            let skip_songs = args.iter().any(|a| a == "--skip-songs");
 
             let mut engine = RustCarbonEngine::load_bundle(&bundle).unwrap_or_else(|e| {
                 eprintln!("Error loading bundle: {}", e);
@@ -68,13 +69,14 @@ fn main() {
                 process::exit(1);
             });
 
-            let res = engine.dub_utterance(
+            let res = engine.dub_utterance_ext(
                 &ja_wav,
                 &script,
                 char_id.as_deref(),
                 None,
                 sig_id,
                 steps,
+                skip_songs,
             );
             write_wav_pcm16(&out_path, &res.dubbed_wav, res.sample_rate as u32).unwrap_or_else(|e| {
                 eprintln!("Error writing WAV: {}", e);
